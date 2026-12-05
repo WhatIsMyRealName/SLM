@@ -1,0 +1,53 @@
+# Recette initiale à évaluer
+[model]
+vocab_size = 16384
+hidden_size = 512
+intermediate_size = 1536
+num_hidden_layers = 16
+num_attention_heads = 8
+num_key_value_heads = 2
+max_position_embeddings = 8192
+tie_word_embeddings = true
+hidden_act = "silu"
+rms_norm_eps = 0.00001
+rope_theta = 10000.0
+attention_dropout = 0.0
+
+[training]
+seed = 42
+threads = 12
+sequence_length = 2048 # Monter à 4096 puis 8192 dans des expériences distinctes.
+tokens_per_step = 32768 # Micro-lot de 1 ; accumulation calculée selon la longueur.
+token_budget = 20000000
+learning_rate = 0.0003
+min_learning_rate = 0.00003
+warmup_fraction = 0.02
+beta1 = 0.9
+beta2 = 0.95
+weight_decay = 0.1
+eps = 0.00000001
+gradient_clip = 1.0
+checkpoint_seconds = 600
+eval_every_steps = 100
+eval_batches = 8
+gradient_checkpointing = true
+dtype = "float32" # Référence CPU ; float16/bfloat16 seulement après essai du backend.
+
+[tools]
+allowed_hosts = ["ma-vie-etudiante.centralelille.fr"]
+timeout_seconds = 10
+max_html_bytes = 2097152
+max_document_chars = 500000
+max_result_chars = 3000
+max_read_chars = 2000
+max_calls = 8
+max_documents = 64
+max_store_chars = 2000000
+
+[evaluation]
+# Cibles de décision proposées ; à réviser après le pilote.
+min_call_validity = 0.99
+min_task_success = 0.80
+min_source_accuracy = 0.95
+target_tokens_per_second = 10
+max_long_context_drop = 0.05

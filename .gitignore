@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+.python/
+*.egg-info/
+build/
+dist/
+runs/
+data/raw/
+data/processed/
+data/tokens/
+data/tokenizer.json

@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "slm-etudiant"
+version = "0.1.0"
+description = "Petit modèle francophone et outils de consultation de ressources étudiantes"
+requires-python = ">=3.15"
+dependencies = [
+    "torch>=2.15,<3",
+    "transformers>=4.57,<5",
+    "tokenizers>=0.22,<0.23",
+    "beautifulsoup4>=4.15,<5",
+    "markdownify>=1.2.4,<2",
+]
+
+[project.scripts]
+slm = "slm.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["slm*", "scrapping*"]
+
+[tool.setuptools.package-data]
+scrapping = ["sources"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
