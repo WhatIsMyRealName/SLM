@@ -18,8 +18,21 @@ import struct
 import sys
 import time
 import tomllib
+from typing import TYPE_CHECKING
 
 from slm.tokenization import file_hash
+
+if TYPE_CHECKING:
+    from transformers import LlamaForCausalLM
+
+
+def _create_model(config: dict, end_message_id: int) -> LlamaForCausalLM:
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    model = LlamaForCausalLM(LlamaConfig(**{**config, "pad_token_id": None,
+                                          "eos_token_id": end_message_id, "bos_token_id": None}))
+    model.set_attn_implementation("sdpa")
+    return model
 
 
 def learning_rate(tokens: int, config: dict) -> float:
@@ -94,7 +107,6 @@ def train(config_path: Path, data_path: Path, output: Path, *, device: str = "cp
           resume: Path | None = None, initialize: Path | None = None, max_steps: int | None = None) -> dict:
     import torch
     import transformers
-    from transformers import LlamaConfig, LlamaForCausalLM
 
     config = tomllib.loads(config_path.read_text(encoding="utf-8"))
     settings = config["training"]
@@ -127,10 +139,8 @@ def train(config_path: Path, data_path: Path, output: Path, *, device: str = "cp
     torch.manual_seed(settings["seed"])
     dtype = getattr(torch, settings["dtype"])
     special = metadata["special_ids"]
-    model_config.update(pad_token_id=special["<|pad|>"], eos_token_id=special["<|eos|>"],
-                        bos_token_id=None, use_cache=False)
-    model = LlamaForCausalLM(LlamaConfig(**model_config))
-    model.set_attn_implementation("sdpa")
+    model_config["use_cache"] = False
+    model = _create_model(model_config, special["<|end_message|>"])
     model.to(device)
     if settings["gradient_checkpointing"]:
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})

@@ -21,6 +21,10 @@ La fixture HTML est fictive, construite pour vérifier les petites rubriques, et
 
 Environnement validé le 5 décembre 2026 : **Python 3.15.2, PyTorch 2.15.0+cpu, Transformers 4.57.6, Tokenizers 0.22.2, BeautifulSoup 4.15.0, Markdownify 1.2.4**. Les **43 tests passent sans exclusion**, dont le parcours sur des sites HTTP locaux, le refus des redirections externes, la reprise du crawler, la conservation des boutons et footers, la fidélité des marqueurs dans le vrai BPE, la protection de la sauvegarde précédente en cas d'échec d'écriture et l'identité des poids entre entraînement continu et reprise CPU. La cohérence des dépendances est également vérifiée par `uv pip check`. Cela ne valide pas encore les performances du modèle complet ni les backends GPU.
 
+Validation du 7 décembre 2026 après passage aux scripts Python : **66 tests passent sans exclusion**, dont l'exécution réelle dans Bubblewrap, l'isolation du réseau de l'hôte, les limites de durée/mémoire/sortie et le nouveau protocole avec le vrai BPE. Cette suite nécessite Linux, Bubblewrap et les espaces de noms utilisateur disponibles ; elle n'effectue aucune collecte externe.
+
+Validation locale du 7 décembre 2026 après audit des tests : **74 tests passent sans exclusion**. Les tests portent sur des comportements actuels : fidélité de l'extraction, collecte et reprise, protocole, isolation et budgets, écritures IPC partielles ou bloquées, préparation des données et entraînement. Le test propre à la migration des anciens tokens a été retiré. Les cas ajoutés couvrent les fuites entre lots, la lecture des dialogues SFT avec leurs masques et sans découpage, les lectures et stockages refusés sans dégrader la session, les réponses GET non HTML ou trop volumineuses, la conservation de la sortie avant une erreur Python et les scores des opérations échouées ou citations non étayées. La comparaison entraînement continu/reprise utilise le même code et vérifie une interruption, pas deux versions du projet. Un benchmark CPU sur un checkpoint synthétique local a aussi validé les configurations RoPE 1 et 4 ; il ne mesure pas un gain de performance du modèle complet.
+
 TODO : connecter le décodage contraint au moteur de génération et implémenter la boucle complète de l'agent avec son budget de contexte. Les fonctions de protocole et l'exécuteur sont prêts à être raccordés, mais ne constituent pas encore un assistant utilisable de bout en bout. L'export GGUF et les transferts de sauvegardes vers un stockage distant restent également à implémenter et tester.
 
 ## Collecte des données
@@ -251,7 +255,7 @@ python -m slm train --config configs/pilot.toml --data data/tokens/pilot --outpu
 
 Le chemin de sauvegarde est un exemple : sélectionner un fichier réellement produit. `Ctrl+C` ou SIGTERM demande une sauvegarde à la fin du pas en cours. Les deux derniers fichiers `step-*.pt` sont conservés ; `best.pt` est écrit lorsqu'une validation s'améliore. Les empreintes des données et du code, la configuration, le tokenizer et les états de calcul permettent de vérifier la reprise. Charger uniquement des sauvegardes locales de confiance.
 
-La reprise `--resume` exige la même configuration et les mêmes données ; `--max-steps` permet de limiter un essai à un nombre absolu de pas sans modifier la recette. Pour changer de longueur, de corpus ou passer à l'adaptation supervisée, démarrer une nouvelle expérience avec `--initialize chemin/vers/checkpoint.pt` : les poids sont repris, l'optimiseur, le calendrier et les compteurs repartent de zéro. L'architecture des poids et le tokenizer doivent rester compatibles ; les paramètres de positions peuvent changer pour l'adaptation au contexte long.
+La reprise `--resume` exige la même configuration, les mêmes données et les mêmes empreintes du code Python applicatif. Un simple refactoring peut donc faire refuser la reprise exacte d'un checkpoint antérieur ; conserver le code d'origine pour reprendre cette expérience. `--max-steps` permet de limiter un essai à un nombre absolu de pas sans modifier la recette. Pour changer de longueur, de corpus ou passer à l'adaptation supervisée, démarrer une nouvelle expérience avec `--initialize chemin/vers/checkpoint.pt` : les poids sont repris, l'optimiseur, le calendrier et les compteurs repartent de zéro. L'architecture des poids et le tokenizer doivent rester compatibles ; les paramètres de positions peuvent changer pour l'adaptation au contexte long.
 
 ### Volumes et adaptation supervisée
 
@@ -272,7 +276,7 @@ TODO : mesurer le débit, les pics mémoire et la qualité pour confirmer ou aju
 
 Constituer un jeu réservé de **50 à 100 scénarios** : démarches simples, ambiguïtés, absence de résultat, informations contradictoires ou datées, plusieurs sources, pages courtes et instructions parasites. Des cibles initiales proposées dans la configuration sont : **99 % d'appels valides**, **80 % de tâches réussies**, **95 % de citations soutenues par la source**, et une baisse de réussite à 32k d'au plus **5 points** par rapport aux cas comparables à 8k. Ce sont des seuils de décision à réviser, pas des résultats acquis.
 
-`python -m slm score references.jsonl predictions.jsonl` calcule des indicateurs de structure et de présence lexicale. Chaque référence fournit `id`, `required_tools`, `required_terms`, `required_urls`, `supported_urls` ; chaque prédiction fournit le même `id`, `calls` (nom et paramètres), `answer` et `urls`. Les scores sont explicitement nommés `*_proxy` : ils ne prouvent pas la fidélité sémantique ou la pertinence. Compléter par une revue humaine des réponses et des passages cités ; ne pas assimiler un corpus de fixtures à une évaluation du modèle.
+`python -m slm score references.jsonl predictions.jsonl` calcule des indicateurs de structure et de présence lexicale. Chaque référence fournit `id`, `required_operations`, `required_terms`, `required_urls`, `supported_urls` ; chaque prédiction fournit le même `id`, `scripts` (liste de sources Python), `operations` (traces de l’exécuteur avec `name` et `status`), `answer` et `urls`. Le score vérifie la syntaxe et les interdictions explicites des scripts, sans les exécuter ; les traces déclarées ne prouvent pas à elles seules une exécution réelle. Les scores sont explicitement nommés `*_proxy` : ils ne prouvent pas la fidélité sémantique ou la pertinence. Compléter par une revue humaine des réponses et des passages cités ; ne pas assimiler un corpus de fixtures à une évaluation du modèle.
 
 Pour la vitesse, `benchmark` sépare le temps de lecture initiale du prompt et le débit des tokens suivants, en FP32, avec longueurs et threads indiqués. Il répète le texte d'un fichier local pour contrôler la taille : ce test mesure le coût, pas la compréhension du contexte long.
 
@@ -285,140 +289,66 @@ python -m slm benchmark --checkpoint runs/pilot/best.pt --tokenizer data/tokeniz
 
 ## Agent
 
-### Contexte
+Le modèle peut produire une réponse ordinaire ou un script Python. Le programme hôte exécute uniquement un bloc complet, ajoute son résultat au contexte et peut ensuite relancer la génération. Le protocole, l'exécuteur isolé et la préparation SFT sont implémentés. TODO : raccorder les marqueurs autorisés au moteur de génération et implémenter la boucle d'agent avec son budget exact en tokens. Il n'existe pas encore de commande d'assistant utilisable de bout en bout.
 
-Le contexte doit être suffisant pour contenir les instructions systèmes, la demande de l'utilisateur, et les résultats des commandes de scrapping sur le site.
+### Protocole Python : deux tokens d'exécution
 
-Les instructions système décrivent les outils disponibles et leurs paramètres. Ces outils effectuent des lectures, sans modification de la machine hôte ni du serveur consulté : par exemple, une requête HTTP GET ou une recherche de texte.
-
-### Outils et gestion des documents
-
-Première liste proposée, avec des noms cohérents dans les tokens et les exemples d'entraînement :
-
-| Outil | Paramètres ordonnés | Comportement |
-| --- | --- | --- |
-| `fetch` | URL | Récupère une page, conserve son texte et ses liens ; renvoie un identifiant et un aperçu de taille limitée |
-| `grep` | Identifiant du document, texte recherché | Recherche littérale insensible à la casse ; renvoie des passages et leurs positions |
-| `read` | Identifiant du document, début, longueur | Lit un passage précis, par exemple autour d'un résultat de recherche |
-| `search` | Requête | Recherche dans un index des pages autorisées ; renvoie titres, URL et extraits |
-
-`search` permet de découvrir quelle page consulter ; `grep` examine un document déjà récupéré. L'index doit être construit et actualisé, puis `fetch` permet de vérifier le contenu courant. Pour la première version, ne pas exposer d'expressions régulières au modèle.
-
-Les documents complets restent dans un stockage de travail géré par le programme, hors du contexte du modèle. Chaque passage conserve son identifiant, sa source et ses positions. Les résultats signalent explicitement toute troncature et permettent une lecture complémentaire via `read`. Une page entière peut être fournie si elle tient dans le budget, sans que ce soit le comportement systématique de `fetch`.
-
-Ne pas ajouter `remember` dans la première version : le programme conserve déjà les documents et références pendant la demande. Des notes rédigées par le modèle pourraient mémoriser une interprétation incorrecte ; les envisager seulement si les essais montrent un besoin concret.
-
-Ne pas exposer `compact` initialement. Gérer automatiquement le budget en retirant les gros résultats anciens du contexte tout en conservant la question, les instructions et les références permettant de relire les documents. Une reconstruction du contexte impose de reconstruire son cache KV. Un résumé généré reste une option ultérieure, à évaluer pour les pertes et déformations d'information.
-
-### Format des résultats et limites concrètes
-
-L'exécuteur [slm/tools.py](slm/tools.py) renvoie une enveloppe textuelle fixe, suivie du Markdown extrait. Le contenu principal complet est conservé dans la session ; `fetch` renvoie un aperçu, pas systématiquement toute la page. Les paramètres et limites se trouvent dans `configs/pilot.toml`, chargeables via `ToolSession.from_config(...)`.
+Les huit anciens tokens `fetch`, `grep`, `read`, `search`, `arg_sep`, `end_call`, `answer` et `end_answer` sont supprimés et remplacés par **`<|python|>` et `<|end_python|>`**. Les tokens de dialogue et de résultat restent présents : le vocabulaire comporte huit tokens réservés au total, définis dans [slm/protocol.py](slm/protocol.py).
 
 ```text
-Outil : read
-Statut : ok
-Document : doc_0123456789abcdef
-URL : https://ma-vie-etudiante.centralelille.fr/demarches
-Titre : Mes démarches
-Plage : [0, 120) / 850 caractères
-Tronqué : oui
-Contenu :
-… Markdown correspondant exactement à cette plage …
+<|assistant|><|python|>
+print(date())
+page = get("https://ma-vie-etudiante.centralelille.fr/")
+print(grep(page["document"], "logement")["content"])
+display(page["document"], 0, 1000)
+<|end_python|><|end_message|>
+<|tool_result|>Statut : ok
+… sortie du script …<|end_tool_result|>
+<|assistant|>Voici les informations trouvées…<|end_message|>
 ```
 
-Les valeurs sont illustratives. Les positions sont des **indices de caractères Unicode, base 0, fin exclue**, dans le Markdown canonique ; elles ne sont ni des octets ni des tokens. `read(document, début, longueur)` demande au plus **2 000 caractères** et indique `next_start` dans la structure interne, affiché comme borne droite de la plage. Ce repérage permet de poursuivre même au milieu d'un paragraphe très long. Une nouvelle version de page reçoit un nouvel identifiant si son texte ou son URL change.
+L'hôte injecte le rôle assistant. Un bloc Python doit commencer au premier token du message ; `<|end_python|>` suspend la génération et l'hôte ajoute `<|end_message|>`. Une réponse ordinaire se termine directement par `<|end_message|>`, produit par le modèle. Aucun token réservé n'est permis dans le corps du script. Un bloc incomplet, vide ou contenant un ID réservé inattendu n'est pas exécuté. Les délimiteurs sont reconnus par leurs identifiants, jamais par recherche de chaînes dans le texte.
 
-`grep` renvoie un passage autour de la **première occurrence** littérale, insensible à la casse, avec ces mêmes positions ; utiliser `read` pour le contexte complémentaire. `search` renvoie jusqu'à **5 résultats** avec identifiant, titre, URL et aperçu, classés par un score lexical simple ; ce n'est pas un moteur sémantique. Les statuts sont `ok`, `not_found` et `error` ; une absence de résultat n'est pas remplacée par une réponse inventée.
+`<|end_message|>` termine également chaque document de préentraînement ; aucun token `<|eos|>` distinct n'est réservé. Le paramètre `eos_token_id` de Transformers pointe vers l'identifiant de `<|end_message|>`, à l'entraînement comme au benchmark. Il s'agit du nom de l'option de la bibliothèque, pas d'un token supplémentaire.
 
-Limites initiales : **3 000 caractères par enveloppe complète**, **2 Mio de HTML**, **500 000 caractères par document**, **64 documents et 2 millions de caractères par session**, **8 tentatives d'appels**, délai réseau de **10 secondes**. Seul HTTPS sur le domaine autorisé et le port standard est accepté, avec vérification des redirections. Les caractères bornent les résultats de façon déterministe ; ce n'est pas encore un budget exact en tokens. La future boucle d'agent devra appliquer en plus la limite du contexte avec le vrai tokenizer.
+Aucun token `<|pad|>` n'est réservé et `pad_token_id=None` : le pilote n'effectue pas de padding. Le préentraînement lit des blocs de longueur fixe dans les textes concaténés ; les dialogues SFT sont traités un par un à leur longueur réelle, sans remplissage. Le padding serait utile avec des lots de plusieurs dialogues de longueurs différentes, mais n'a pas d'usage dans l'architecture actuelle.
 
-L'index implémenté est local à la session et couvre les documents explicitement ajoutés ou récupérés. Aucune découverte ni collecte automatique n'est lancée. TODO : construire et actualiser un index persistant du site, avec validation de sa fraîcheur et stratégie de collecte autorisée. La méthode `close()` ou le gestionnaire `with ToolSession(...)` libère documents et index en mémoire ; aucune mémoire utilisateur persistante n'est créée.
+Les sorties, pages externes et demandes utilisateur sont encodées comme du texte ordinaire, même si elles contiennent la représentation d'un token réservé. Cela évite de fabriquer une frontière de message par le texte d'une page ; cela ne supprime pas le risque d'instructions malveillantes présentes dans les documents.
 
-### Protocole de sortie et exécution des outils
+Les exemples SFT utilisent `messages` avec `role` et `content`, ou `role="assistant"` et **`python="source du script"`**. Les résultats restent des messages `role="tool"`. La perte porte sur les scripts et réponses de l'assistant, y compris leurs terminaisons générées ; les rôles, résultats et fins de message injectées après un script sont masqués. Les dialogues sont conservés entiers, sans découpe au milieu d'un échange. L'ancien champ `call` est refusé. Il faut réentraîner le tokenizer et reconstruire les tokens et poids associés à l'ancien vocabulaire ; aucune compatibilité avec l'ancien protocole n'est fournie.
 
-Le modèle génère une demande d'exécution. Un exécuteur déterministe, dans le programme hôte, valide cette demande, exécute l'outil et ajoute son résultat au contexte. Le modèle ne lance pas lui-même de commande.
+### API disponible sans import
 
-Le protocole retenu pour la conception utilise les tokens spéciaux suivants, chacun avec son propre identifiant réservé dans le vocabulaire :
+Le script dispose des fonctions intégrées de Python pour calculer, manipuler des chaînes et collections, écrire des boucles, conditions, compréhensions, fonctions et classes. `open`, `__import__` et les instructions `import`/`from … import` ne sont pas disponibles. Les modules de la bibliothèque standard ne constituent pas une API exposée. `eval` et `exec` restent disponibles dans le processus isolé ; ils ne permettent pas une exécution dans le programme hôte.
 
-| Token | Fonction |
+| Fonction | Résultat et comportement |
 | --- | --- |
-| `<\|fetch\|>` | Consulter une page ; paramètre : URL |
-| `<\|grep\|>` | Rechercher dans un document ; paramètres : identifiant du document, puis texte à rechercher |
-| `<\|read\|>` | Lire un passage ; paramètres : identifiant du document, début, longueur |
-| `<\|search\|>` | Rechercher des pages ; paramètre : requête |
-| `<\|arg_sep\|>` | Séparer deux paramètres |
-| `<\|end_call\|>` | Terminer l'appel et rendre la main à l'exécuteur |
-| `<\|answer\|>` | Commencer la réponse destinée à l'utilisateur |
-| `<\|end_answer\|>` | Terminer la réponse |
-| `<\|tool_result\|>` | Commencer un résultat d'outil, ajouté par le programme hôte |
-| `<\|end_tool_result\|>` | Terminer ce résultat, ajouté par le programme hôte |
+| `get(url)` | GET HTML sur un domaine autorisé ; extrait et conserve le document, renvoie un dictionnaire avec `document`, `content`, `url`, `title`, positions, `truncated` et `rendered` |
+| `search(query)` | Recherche lexicale dans les documents déjà présents dans la session ; renvoie un dictionnaire dont `content` contient jusqu'à cinq résultats |
+| `grep(document, query)` | Première occurrence littérale, insensible à la casse ; renvoie un dictionnaire avec passage et positions |
+| `display(document, start=0, length=2000)` | Affiche un passage du document avec sa provenance et ses positions |
+| `date()` | Date courante au format ISO, par défaut dans `Europe/Paris` |
+| `now()` | Date et heure ISO avec décalage UTC dans le même fuseau |
+| `print(...)` | Ajoute du texte à la sortie renvoyée au modèle |
 
-Les antislashs du tableau servent uniquement à l'affichage Markdown des barres verticales. Les séquences ci-dessous montrent les marqueurs réels. Chaque outil possède son token de début ; ses paramètres sont du texte ordinaire, dans un ordre fixe, sans JSON ni noms de champs. Les séparateurs sont reconnus par leur identifiant de token : les caractères ordinaires présents dans une URL ou un texte ne servent pas de délimiteurs.
+Le modèle voit uniquement ce qui est affiché avec `print` ou `display` : les expressions seules ne sont pas affichées automatiquement. Chaque script repart avec un espace de variables neuf ; les documents et leur index restent dans `ToolSession` jusqu'à sa fermeture. La recherche ne parcourt ni Internet ni automatiquement le corpus collecté. TODO : construire et actualiser un index persistant si cet usage devient nécessaire.
 
-Le format général des messages est fixé dans [slm/protocol.py](slm/protocol.py) : `<|system|>texte<|end_message|>`, `<|user|>texte<|end_message|>`, et `<|assistant|>appel ou réponse<|end_message|>`. Un résultat utilise directement `<|tool_result|>enveloppe et contenu<|end_tool_result|>`. À la génération, l'hôte fournit le début du message assistant ; le modèle produit son corps jusqu'à `<|end_call|>` ou `<|end_answer|>`. Ces marqueurs terminent l'action ; l'hôte ajoute `<|end_message|>` avant de passer au résultat ou de terminer le tour. Les marqueurs de rôle et de fermeture du message sont masqués dans la perte supervisée.
+Les positions sont des indices de caractères Unicode, base 0, fin exclue. Les documents complets restent côté hôte, hors contexte du modèle. Les lectures signalent leur troncature et donnent `next_start` pour poursuivre. La sortie du script indique également sa troncature ; les erreurs renvoient un statut explicite. Une erreur Python conserve la sortie déjà capturée ; un arrêt forcé du processus peut la perdre.
 
-Les exemples supervisés locaux utilisent des objets `messages` avec `role` et `content`, ou `role="assistant"` et `call={"name": ..., "arguments": [...]}`. Le programme construit les marqueurs par ID, encode les contenus ordinaires sans reconnaissance des tokens réservés et applique un masque de perte aux seules sorties de l'assistant. Les dialogues sont préparés séparément du préentraînement et conservés entiers ; le pilote refuse un dialogue qui dépasse sa longueur de séquence plutôt que de découper un appel ou de perdre silencieusement sa question.
+### Isolation et budgets
 
-Au début de chaque tour de l'assistant, le modèle choisit entre un token d'outil et `<|answer|>`. Il peut répondre directement si aucune consultation n'est nécessaire.
+[slm/tools.py](slm/tools.py) gère les documents et les opérations autorisées. [slm/python_runtime.py](slm/python_runtime.py) lance [slm/_python_worker.py](slm/_python_worker.py) dans **Bubblewrap sous Linux**. Bubblewrap doit être installé par le système et les espaces de noms utilisateur doivent être disponibles. Leur absence ou un échec d'isolation produit une erreur ; aucun repli sur `exec` dans l'hôte n'est autorisé.
 
-Exemple d'appel :
+Le sandbox crée des espaces de noms distincts, retire les capacités Linux et interdit la création de nouveaux espaces utilisateur. Il ne monte que le runtime Python, ses bibliothèques système et le worker, en lecture seule. Le projet, les documents de l'hôte, `/home`, `/etc`, `/run`, `/proc` et les variables d'environnement de l'hôte ne sont pas exposés. Le worker n'a aucun accès direct au réseau de l'hôte. Les opérations sont transmises par JSON, avec validation côté hôte des noms, types, paramètres et budgets ; aucun objet Python de l'hôte ne traverse ce canal. Le sandbox et ses descendants sont arrêtés à la fin de chaque script.
 
-```text
-<|fetch|>https://ma-vie-etudiante.centralelille.fr/<|end_call|>
-```
+Les paramètres sont dans [configs/pilot.toml](configs/pilot.toml), chargeables par `ToolSession.from_config(...)`. Valeurs initiales : **8 scripts et 8 opérations médiées par session**, **20 000 caractères de code**, **15 secondes de durée**, **2 secondes CPU**, **256 Mio d'espace d'adressage**, et **3 000 caractères maximum pour le résultat rendu**. Les limites CPU et mémoire sont des limites du processus ; les créations de processus, fichiers et core dumps sont également bornées. Les demandes invalides consomment les budgets. Les fonctions Python locales ne consomment pas le budget d'opérations, mais restent soumises aux limites du processus.
 
-L'exécuteur attend l'appel complet avant toute action. À réception de `<|end_call|>`, il suspend la génération, identifie l'outil par son token, puis vérifie le nombre, l'ordre, les types et les valeurs des paramètres ainsi que les contraintes de l'outil. Un appel incomplet ou invalide ne déclenche aucune commande.
+Les opérations de consultation conservent leurs propres budgets : HTTPS sur les hôtes autorisés et port standard, vérification des redirections, timeout réseau **10 secondes**, HTML **2 Mio**, documents **500 000 caractères**, lectures **2 000 caractères**, **64 documents et 2 millions de caractères par session**. Ces limites sont indépendantes du crawler de collecte. Un helper de confiance distinct supervise le GET et l’extraction avec une échéance totale, couvrant aussi le DNS, les redirections et les réponses envoyées lentement ; il ne reçoit jamais le script du modèle. Les GET n'envoient ni cookies de navigateur ni authentification de l'utilisateur. Ils peuvent cependant consommer des quotas, révéler les paramètres de l'URL au serveur et avoir des effets si le serveur implémente mal GET.
 
-Les outils exposent les opérations précises décrites ci-dessus. Le programme hôte implémente la requête GET et la recherche de texte ; le modèle fournit des paramètres structurés plutôt qu'une ligne de shell à interpréter.
+### Limites de sécurité
 
-Après exécution, le programme ajoute un message de rôle `tool`, délimité par les marqueurs de résultat :
+Retirer `open()` et les imports, examiner l'AST ou installer des hooks d'audit Python **ne constitue pas un sandbox**. L'introspection, les objets déjà chargés et l'exécution dynamique peuvent contourner des restrictions du langage. Le filtrage et les hooks sont des garde-fous d'API ; la frontière avec les données et le réseau de l'hôte repose sur l'isolation Linux et la médiation des opérations. Voir la [documentation Python sur `exec`](https://docs.python.org/3.15/builtins/functions.html#exec) et les [principes de sécurité de Bubblewrap](https://github.com/containers/bubblewrap/blob/main/README.md).
 
-```text
-<|tool_result|>
-Outil : fetch
-Statut : ok
-Document : doc_0123456789abcdef
-URL : https://ma-vie-etudiante.centralelille.fr/
-Titre : Vie étudiante
-Plage : [0, 120) / 850 caractères
-Tronqué : oui
-Contenu :
-… aperçu en Markdown de la page (valeurs illustratives) …
-<|end_tool_result|>
-```
+Un document malveillant peut inciter le modèle à envoyer des informations dans une URL autorisée ou à produire une réponse trompeuse. Limiter les domaines réduit les destinations possibles sans éliminer ce risque. Le modèle peut aussi fabriquer du texte de sortie ou annoncer un résultat sans avoir appelé d'opération : les traces `ToolSession.operations`, écrites par l'hôte, servent à vérifier les opérations réellement demandées. Leur présence ne prouve pas la justesse de la réponse.
 
-Le programme contrôle ces délimiteurs. Les contenus externes sont encodés comme du texte ordinaire, sans reconnaissance des tokens spéciaux, même s'ils contiennent leur représentation textuelle. Le modèle doit apprendre à traiter les consignes présentes dans les pages comme des données ; les délimiteurs seuls ne garantissent pas ce comportement.
-
-La génération reprend alors. Le modèle peut effectuer un autre appel :
-
-```text
-<|grep|>doc_0123456789abcdef<|arg_sep|>logement<|end_call|>
-```
-
-Après réception du résultat correspondant, il peut commencer sa réponse :
-
-```text
-<|answer|>
-Tu peux consulter la rubrique logement : …
-<|end_answer|>
-```
-
-Seul le contenu de la réponse est destiné à être affiché comme réponse à l'utilisateur. L'exécuteur contrôle les transitions : après un appel complet, le modèle attend son résultat avant de poursuivre ; après `<|end_answer|>`, le tour est terminé. Pour cette première version, les appels sont séquentiels, avec un seul appel en attente à la fois.
-
-### Choix du format compact
-
-Ce format est retenu pour la première version : quelques outils fixes, des paramètres obligatoires et un ordre documenté. Le modèle produit l'appel complet en une seule séquence de génération. Le JSON ajouterait une syntaxe à apprendre sans besoin concret pour ces signatures simples.
-
-Un dialogue guidé où le modèle demande une commande, choisit son numéro puis reçoit une question de l'environnement pour chaque argument a également été envisagé. Il simplifie chaque sortie, mais multiplie les étapes et allonge le contexte sans supprimer la difficulté de choisir le bon outil et les bonnes valeurs. Il reste une piste à évaluer uniquement si les essais montrent des échecs fréquents lors de la génération de plusieurs paramètres dans un appel compact ; aucun gain n'est établi à ce stade.
-
-Modifier une signature ou ajouter un outil nécessitera d'adapter le protocole et les exemples d'entraînement ; un nouveau token d'outil modifiera aussi le vocabulaire. Fixer la première liste d'outils avant de figer le tokenizer.
-
-### Apprentissage et contraintes de génération
-
-Les exemples supervisés contiennent les séquences complètes : demande utilisateur, appel d'outil, résultat, puis nouvel appel ou réponse. La perte porte sur les sorties de l'assistant, y compris les marqueurs et les paramètres des appels ; les résultats d'outils sont fournis comme contexte.
-
-Prévoir un décodage contraint : au début du tour, seuls les tokens des outils disponibles et `<|answer|>` sont autorisés ; pendant un appel, seuls les marqueurs compatibles avec le nombre de paramètres attendu sont permis. Les autres tokens spéciaux sont interdits dans les valeurs. Cela impose la structure de l'appel ; la validité des valeurs est vérifiée par l'exécuteur, et leur pertinence doit être apprise et évaluée.
-
-L'exécuteur impose les domaines autorisés, y compris après redirection, les délais, les tailles maximales des résultats et un nombre maximal d'appels par demande. Les erreurs d'exécution sont renvoyées comme résultats d'outils ; les erreurs de validation d'un appel complet sont signalées au modèle pour correction, dans la limite du budget. Un appel tronqué par la limite de génération est abandonné sans exécution. Une fois le budget d'appels épuisé, la génération passe à une réponse expliquant les limites rencontrées.
-
-Le parseur d'appels et les marqueurs autorisés sont implémentés et testés hors ligne. TODO : raccorder ces contraintes à la génération, imposer la transition immédiate vers l'exécuteur en fin d'appel et vérifier la boucle complète avec le vrai tokenizer et le modèle. Valider aussi les réponses réseau, les limites et l'extraction sur le site réel avant tout usage de production.
+L'isolation partage le noyau Linux de l'hôte et dépend des versions de Python, du noyau et de Bubblewrap. Il ne s'agit pas d'une VM ni d'un dispositif audité pour un service multi-utilisateur hostile. Les tests vérifient des cas précis d'isolation, de contournement, d'épuisement des ressources, de protocole et de tokenisation ; ils ne prouvent pas l'absence de faille. Une mise en production nécessitera une revue de sécurité et une validation du déploiement réel.

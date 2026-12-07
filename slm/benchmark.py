@@ -6,12 +6,12 @@ from pathlib import Path
 import time
 
 from slm.tokenization import LocalCodec, file_hash
+from slm.training import _create_model
 
 
 def benchmark(checkpoint: Path, tokenizer: Path, prompt: Path, *, lengths: list[int],
               new_tokens: int = 128, threads: int = 12, device: str = "cpu", rope_factor: float = 1.0) -> list[dict]:
     import torch
-    from transformers import LlamaConfig, LlamaForCausalLM
 
     if not lengths or min(lengths) < 1 or new_tokens < 2 or rope_factor < 1:
         raise ValueError("Longueurs et facteur RoPE invalides")
@@ -28,8 +28,7 @@ def benchmark(checkpoint: Path, tokenizer: Path, prompt: Path, *, lengths: list[
         config["max_position_embeddings"] = int(original_context * rope_factor)
     if max(lengths) + new_tokens > config["max_position_embeddings"]:
         raise ValueError("Prompt + génération dépassent le contexte ; ajuster les longueurs ou --rope-factor")
-    model = LlamaForCausalLM(LlamaConfig(**config))
-    model.set_attn_implementation("sdpa")
+    model = _create_model(config, state["identity"]["data"]["special_ids"]["<|end_message|>"])
     model.load_state_dict(state["model"])
     del state
     model.to(device).eval()

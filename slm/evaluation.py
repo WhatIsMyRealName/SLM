@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from scrapping.corpus import rows
-from slm.protocol import TOOL_ARITY
+from slm.python_policy import OPERATIONS, validate_python
 
 
 def score_predictions(references: Path, predictions: Path) -> dict:
@@ -20,28 +19,35 @@ def score_predictions(references: Path, predictions: Path) -> dict:
     successful, valid, calls_count, citations, correct_citations = 0, 0, 0, 0, 0
     for reference in expected:
         prediction = actual[reference["id"]]
-        calls = prediction.get("calls", [])
+        if "calls" in prediction or "required_tools" in reference:
+            raise ValueError("Ancien format d'évaluation abandonné : utiliser scripts et required_operations")
+        scripts = prediction.get("scripts", [])
+        if not isinstance(scripts, list):
+            raise ValueError("scripts doit être une liste de sources Python")
         case_valid = True
-        for call in calls:
+        for code in scripts:
             calls_count += 1
-            name, arguments = call.get("name"), call.get("arguments", [])
-            good = name in TOOL_ARITY and len(arguments) == TOOL_ARITY[name] and all(isinstance(a, str) and a.strip() for a in arguments)
-            if good and name == "read":
-                good = all(a.isdecimal() for a in arguments[1:]) and int(arguments[2]) > 0
-            if good and name == "fetch":
-                good = urlsplit(arguments[0]).scheme == "https" and bool(urlsplit(arguments[0]).hostname)
-            valid += bool(good)
+            try:
+                validate_python(code)
+                good = True
+            except (ValueError, SyntaxError, RecursionError):
+                good = False
+            valid += good
             case_valid = case_valid and good
+        operations = prediction.get("operations", [])
+        executed = {operation.get("name") for operation in operations
+                    if isinstance(operation, dict) and isinstance(operation.get("name"), str)
+                    and operation["name"] in OPERATIONS and operation.get("status") in {"ok", "not_found"}}
         urls = set(prediction.get("urls", []))
         supported = set(reference.get("supported_urls", []))
         citations += len(urls)
         correct_citations += len(urls & supported)
         answer = prediction.get("answer", "").casefold()
         terms_ok = all(term.casefold() in answer for term in reference.get("required_terms", []))
-        tools_ok = all(any(call.get("name") == name for call in calls) for name in reference.get("required_tools", []))
+        tools_ok = set(reference.get("required_operations", [])).issubset(executed)
         urls_ok = set(reference.get("required_urls", [])).issubset(urls) and urls.issubset(supported)
         successful += terms_ok and tools_ok and urls_ok and case_valid
     return {"cases": len(expected), "task_success_proxy": successful / len(expected),
-            "call_validity_proxy": valid / calls_count if calls_count else None,
+            "script_validity_proxy": valid / calls_count if calls_count else None,
             "source_accuracy_proxy": correct_citations / citations if citations else None,
-            "note": "Vérifications lexicales et structurelles ; fidélité, exhaustivité et pertinence à revoir humainement."}
+            "note": "Syntaxe Python et traces déclarées, sans exécution ; fidélité, sécurité et pertinence à revoir humainement."}

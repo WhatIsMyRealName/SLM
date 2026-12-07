@@ -5,14 +5,13 @@ from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
-from pathlib import Path
 import sqlite3
-import tempfile
 from threading import Thread
 import unittest
 from unittest.mock import patch
 
 from scrapping.crawler import CrawlLimits, Site, crawl, discover_links, normalize_url
+from tests.support import LocalFiles
 
 
 @contextmanager
@@ -48,14 +47,13 @@ def html(content: str):
     return 200, {"Content-Type": "text/html; charset=utf-8"}, content
 
 
-class CrawlerTests(unittest.TestCase):
+class CrawlerTests(LocalFiles):
     limits = CrawlLimits()
 
-    def run_crawl(self, root, directory, limits=None):
-        path = Path(directory)
-        (path / "sources").write_text(root + "/\n", encoding="utf-8")
+    def run_crawl(self, root, limits=None):
+        (self.root / "sources").write_text(root + "/\n", encoding="utf-8")
         with redirect_stdout(io.StringIO()):
-            return crawl(path / "sources", path / "crawl", limits=limits or self.limits)
+            return crawl(self.root / "sources", self.root / "crawl", limits=limits or self.limits)
 
     def test_normalization_and_host_boundary(self):
         self.assertEqual(normalize_url("https://example.org:443/a?utm_source=x&b=2&a=1#title"), "https://example.org/a?a=1&b=2")
@@ -80,15 +78,15 @@ class CrawlerTests(unittest.TestCase):
                 "/contact": html('<main>Contact scolarité</main>'),
                 "/redirect": (302, {"Location": external + "/"}, ""),
             }
-            with website(routes) as (root, requests), tempfile.TemporaryDirectory() as temporary:
-                result = self.run_crawl(root, temporary)
+            with website(routes) as (root, requests):
+                result = self.run_crawl(root)
                 self.assertEqual(result["counts"], {"ok": 4, "error": 1})
                 self.assertIn("/private", requests)
                 self.assertNotIn("/robots.txt", requests)
                 self.assertNotIn("/guide.pdf", requests)
                 self.assertEqual(requests.count("/services"), 1)
                 self.assertFalse(external_requests)
-                output = Path(temporary) / "crawl"
+                output = self.root / "crawl"
                 rows = [json.loads(line) for line in (output / "manifest.jsonl").read_text().splitlines()]
                 self.assertEqual(len(rows), 4)
                 self.assertTrue(all((output / row["path"]).exists() for row in rows))
@@ -99,19 +97,19 @@ class CrawlerTests(unittest.TestCase):
     def test_resumption_preserves_pending_queue_and_does_not_refetch(self):
         routes = {"/": html('<main><a href="/a">A</a><a href="/b">B</a></main>'),
                   "/a": html('<main>Une aide.</main>'), "/b": html('<main>Une bourse.</main>')}
-        with website(routes) as (root, requests), tempfile.TemporaryDirectory() as temporary:
-            first = self.run_crawl(root, temporary)
+        with website(routes) as (root, requests):
+            first = self.run_crawl(root)
             self.assertEqual(first["counts"], {"ok": 3})
-            second = self.run_crawl(root, temporary)
+            second = self.run_crawl(root)
             self.assertEqual(second["counts"], {"ok": 3})
             self.assertEqual(requests.count("/"), 1)
-            self.assertEqual(len((Path(temporary) / "crawl/manifest.jsonl").read_text().splitlines()), 3)
+            self.assertEqual(len((self.root / "crawl/manifest.jsonl").read_text().splitlines()), 3)
 
     def test_redirect_ignores_robots_disallow(self):
         routes = {"/robots.txt": (200, {}, "User-agent: *\nDisallow: /private\n"),
                   "/": (302, {"Location": "/private"}, ""), "/private": html("<main>secret</main>")}
-        with website(routes) as (root, requests), tempfile.TemporaryDirectory() as temporary:
-            result = self.run_crawl(root, temporary)
+        with website(routes) as (root, requests):
+            result = self.run_crawl(root)
             self.assertEqual(result["counts"], {"ok": 1})
             self.assertIn("/private", requests)
             self.assertNotIn("/robots.txt", requests)
@@ -120,20 +118,20 @@ class CrawlerTests(unittest.TestCase):
         routes = {"/": html('<main><a href="/file">Fichier</a><a href="/a">A</a></main>'),
                   "/file": (200, {"Content-Type": "application/pdf"}, b"%PDF"),
                   "/a": html('<main><a href="/deeper">Suite</a></main>'), "/deeper": html("<main>Fin</main>")}
-        with website(routes) as (root, requests), tempfile.TemporaryDirectory() as temporary:
-            result = self.run_crawl(root, temporary)
+        with website(routes) as (root, requests):
+            result = self.run_crawl(root)
             self.assertEqual(result["counts"], {"error": 1, "ok": 3})
             self.assertIn("/deeper", requests)
 
     def test_interruption_rolls_back_page_and_can_resume(self):
         routes = {"/": html('<main><a href="/a">A</a></main>'), "/a": html('<main>Suite</main>')}
-        with website(routes) as (root, requests), tempfile.TemporaryDirectory() as temporary:
+        with website(routes) as (root, requests):
             with patch("scrapping.crawler.extract_page", side_effect=KeyboardInterrupt):
                 with self.assertRaises(KeyboardInterrupt):
-                    self.run_crawl(root, temporary)
-            with closing(sqlite3.connect(Path(temporary) / "crawl/crawl.sqlite3")) as connection:
+                    self.run_crawl(root)
+            with closing(sqlite3.connect(self.root / "crawl/crawl.sqlite3")) as connection:
                 self.assertEqual(connection.execute("SELECT url,status FROM pages").fetchall(), [(root + "/", "pending")])
-            self.assertEqual(self.run_crawl(root, temporary)["counts"], {"ok": 2})
+            self.assertEqual(self.run_crawl(root)["counts"], {"ok": 2})
 
     def test_retries_network_errors_at_most_twice_across_resumption(self):
         calls = 0
@@ -145,43 +143,43 @@ class CrawlerTests(unittest.TestCase):
 
         routes = {"/": html('<main><a href="/temporary">Temporaire</a><a href="/failure">Échec</a></main>'),
                   "/temporary": temporary_failure, "/failure": (503, {}, "indisponible")}
-        with website(routes) as (root, requests), tempfile.TemporaryDirectory() as temporary:
-            self.assertEqual(self.run_crawl(root, temporary)["counts"], {"error": 1, "ok": 2})
-            self.run_crawl(root, temporary)
+        with website(routes) as (root, requests):
+            self.assertEqual(self.run_crawl(root)["counts"], {"error": 1, "ok": 2})
+            self.run_crawl(root)
             self.assertEqual(requests.count("/temporary"), 2)
             self.assertEqual(requests.count("/failure"), 2)
-            with closing(sqlite3.connect(Path(temporary) / "crawl/crawl.sqlite3")) as connection:
+            with closing(sqlite3.connect(self.root / "crawl/crawl.sqlite3")) as connection:
                 self.assertEqual(connection.execute("SELECT max(attempts) FROM pages").fetchone()[0], 2)
 
-    def test_default_crawl_exceeds_old_page_and_depth_quotas(self):
+    def test_crawl_follows_a_long_chain_to_its_last_page(self):
         routes = {f"/{index}": html(f'<main>Page {index}<a href="/{index + 1}">Suite</a></main>')
                   for index in range(60)}
         routes["/"] = html('<main><a href="/0">Départ</a></main>')
         routes["/60"] = html("<main>Fin</main>")
-        with website(routes) as (root, requests), tempfile.TemporaryDirectory() as temporary:
-            self.assertEqual(self.run_crawl(root, temporary)["counts"], {"ok": 62})
+        with website(routes) as (root, requests):
+            self.assertEqual(self.run_crawl(root)["counts"], {"ok": 62})
             self.assertEqual(len(requests), 62)
+            self.assertIn("/60", requests)
 
     def test_second_interruption_does_not_allow_a_third_attempt(self):
-        with website({"/": html("<main>Texte</main>")}) as (root, requests), tempfile.TemporaryDirectory() as temporary:
+        with website({"/": html("<main>Texte</main>")}) as (root, requests):
             for _ in range(2):
                 with patch("scrapping.crawler.extract_page", side_effect=KeyboardInterrupt):
                     with self.assertRaises(KeyboardInterrupt):
-                        self.run_crawl(root, temporary)
-            self.assertEqual(self.run_crawl(root, temporary)["counts"], {"error": 1})
+                        self.run_crawl(root)
+            self.assertEqual(self.run_crawl(root)["counts"], {"error": 1})
             self.assertEqual(requests.count("/"), 2)
 
     def test_large_html_and_markdown_are_not_limited(self):
         content = "Texte complet. " * 150_000
-        with website({"/": html(f"<main>{content}</main>")}) as (root, _), tempfile.TemporaryDirectory() as temporary:
-            self.assertEqual(self.run_crawl(root, temporary)["counts"], {"ok": 1})
-            document_path = next((Path(temporary) / "crawl/documents").glob("*.json"))
+        with website({"/": html(f"<main>{content}</main>")}) as (root, _):
+            self.assertEqual(self.run_crawl(root)["counts"], {"ok": 1})
+            document_path = next((self.root / "crawl/documents").glob("*.json"))
             self.assertEqual(json.loads(document_path.read_text())["content"], content.strip())
 
     def test_rejects_bad_limits_before_any_network_call(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            with self.assertRaises(ValueError):
-                self.run_crawl("https://example.org", temporary, replace(self.limits, timeout_seconds=0))
+        with self.assertRaises(ValueError):
+            self.run_crawl("https://example.org", replace(self.limits, timeout_seconds=0))
 
 
 if __name__ == "__main__":

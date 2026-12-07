@@ -3,18 +3,25 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from http.client import HTTPException
 from pathlib import Path
 import re
+import json
+import math
+import subprocess
+import sys
 import tomllib
+import time
+from zoneinfo import ZoneInfo
 from urllib.error import URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from scrapping.pages import Document, canonical_url, extract_page
-from slm.protocol import Call, TOOL_ARITY
+from slm.python_policy import OPERATIONS, validate_python
+from slm.python_runtime import ScriptResult, execute_python
 
 
 @dataclass(frozen=True)
@@ -28,6 +35,22 @@ class ToolLimits:
     max_calls: int = 8
     max_documents: int = 64
     max_store_chars: int = 2_000_000
+    max_scripts: int = 8
+    max_code_chars: int = 20_000
+    script_wall_seconds: float = 15.0
+    script_cpu_seconds: int = 2
+    script_memory_bytes: int = 268_435_456
+    timezone: str = "Europe/Paris"
+
+    def validate(self) -> None:
+        numeric = (self.timeout_seconds, self.max_html_bytes, self.max_document_chars,
+                   self.max_result_chars, self.max_read_chars, self.max_calls,
+                   self.max_documents, self.max_store_chars, self.max_scripts,
+                   self.max_code_chars, self.script_wall_seconds, self.script_cpu_seconds,
+                   self.script_memory_bytes)
+        if any(not math.isfinite(value) or value <= 0 for value in numeric) or self.max_result_chars < 400:
+            raise ValueError("Budgets des outils invalides")
+        ZoneInfo(self.timezone)
 
 
 @dataclass(frozen=True)
@@ -74,9 +97,12 @@ def words(text: str) -> list[str]:
 class ToolSession:
     def __init__(self, limits: ToolLimits | None = None):
         self.limits = limits or ToolLimits()
+        self.limits.validate()
         self.documents: dict[str, Document] = {}
         self.index: dict[str, dict[str, int]] = {}
         self.calls = 0
+        self.scripts = 0
+        self.operations: list[dict[str, str]] = []
         self.stored_chars = 0
 
     @classmethod
@@ -95,6 +121,7 @@ class ToolSession:
         self.documents.clear()
         self.index.clear()
         self.stored_chars = 0
+        self.operations.clear()
 
     def check_url(self, url: str) -> str:
         url = canonical_url(url)
@@ -119,32 +146,90 @@ class ToolSession:
             self.index.setdefault(word, {})[document.id] = count
         return document.id
 
-    def run(self, call: Call) -> ToolResult:
-        if self.calls >= self.limits.max_calls:
-            return ToolResult(call.name, "error", "Budget d'appels épuisé ; répondre avec les éléments disponibles.")
-        self.calls += 1 # Les tentatives invalides consomment aussi le budget.
+    def run(self, code: str) -> ScriptResult:
+        if self.scripts >= self.limits.max_scripts:
+            return ScriptResult("error", error="Budget de scripts épuisé")
+        self.scripts += 1
         try:
-            if call.name not in TOOL_ARITY or len(call.arguments) != TOOL_ARITY[call.name]:
-                raise ValueError("Signature d'outil incorrecte")
-            if any(not value.strip() for value in call.arguments):
-                raise ValueError("Paramètre vide")
-            if call.name == "fetch":
-                result = self.fetch(call.arguments[0])
-            elif call.name == "grep":
-                result = self.grep(*call.arguments)
-            elif call.name == "read":
-                result = self.read(call.arguments[0], int(call.arguments[1]), int(call.arguments[2]))
-            else:
-                result = self.search(call.arguments[0])
-            if len(result.render()) > self.limits.max_result_chars:
-                raise ValueError("Enveloppe de résultat trop longue")
-            return result
-        except (ValueError, LookupError, URLError, TimeoutError, UnicodeError, HTTPException) as error:
-            # Ne jamais renvoyer les paramètres complets ou un traceback au modèle.
-            message = "Document inconnu ou supprimé" if isinstance(error, KeyError) else str(error)[:200]
-            return ToolResult(call.name, "error", message)
+            validate_python(code, max_chars=self.limits.max_code_chars)
+            deadline = time.monotonic() + self.limits.script_wall_seconds
+            return execute_python(code, wall_seconds=self.limits.script_wall_seconds,
+                                  cpu_seconds=self.limits.script_cpu_seconds,
+                                  memory_bytes=self.limits.script_memory_bytes,
+                                  output_chars=self.limits.max_result_chars - 350,
+                                  operation=lambda message: self._operation(message, deadline))
+        except (ValueError, SyntaxError, RecursionError, OSError) as error:
+            return ScriptResult("error", error=str(error)[:200])
 
-    def fetch(self, url: str) -> ToolResult:
+    def _operation(self, message: object, deadline: float) -> dict:
+        """Seul point d'entrée du worker : aucun objet Python hôte ne le traverse."""
+        if self.calls >= self.limits.max_calls:
+            return {"status": "error", "error": "Budget d'opérations épuisé"}
+        self.calls += 1  # Les demandes invalides consomment aussi le budget.
+        name = "invalid"
+        try:
+            if not isinstance(message, dict) or set(message) != {"op", "args"}:
+                raise ValueError("Demande d'opération invalide")
+            name, args = message["op"], message["args"]
+            if not isinstance(name, str) or name not in OPERATIONS or not isinstance(args, list):
+                raise ValueError("Opération inconnue")
+            arity = {"get": 1, "search": 1, "grep": 2, "display": 3, "date": 0, "now": 0}
+            if len(args) != arity[name]:
+                raise ValueError("Nombre de paramètres incorrect")
+            if name in {"get", "search", "grep", "display"} and not isinstance(args[0], str):
+                raise ValueError("URL, requête ou identifiant textuel attendu")
+            if name == "grep" and not isinstance(args[1], str):
+                raise ValueError("Texte recherché attendu")
+            if name == "display" and any(type(value) is not int for value in args[1:]):
+                raise ValueError("Positions entières attendues")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError("Durée maximale du script dépassée")
+            if name == "get":
+                result = self.fetch(args[0], timeout=min(self.limits.timeout_seconds, remaining))
+            elif name == "grep":
+                result = self.grep(*args)
+            elif name == "display":
+                result = self.read(*args)
+            elif name == "search":
+                result = self.search(args[0])
+            else:
+                current = datetime.now(ZoneInfo(self.limits.timezone))
+                self.operations.append({"name": name, "status": "ok"})
+                return {"status": "ok", "value": current.date().isoformat() if name == "date" else current.isoformat()}
+            rendered = result.render()
+            if len(rendered) > self.limits.max_result_chars:
+                raise ValueError("Enveloppe de résultat trop longue")
+            self.operations.append({"name": name, "status": result.status})
+            return {"status": "ok", "value": {**asdict(result), "rendered": rendered}}
+        except (ValueError, LookupError, OSError, URLError, UnicodeError, HTTPException) as error:
+            self.operations.append({"name": name if isinstance(name, str) and name in OPERATIONS else "invalid", "status": "error"})
+            message = "Document inconnu ou supprimé" if isinstance(error, KeyError) else str(error)[:200]
+            return {"status": "error", "error": message}
+
+    def fetch(self, url: str, *, timeout: float | None = None) -> ToolResult:
+        url = self.check_url(url)
+        duration = self.limits.timeout_seconds if timeout is None else timeout
+        payload = json.dumps({"url": url, "limits": asdict(self.limits)})
+        try:
+            # Un processus de confiance distinct impose une échéance totale,
+            # incluant DNS, redirections, téléchargement et extraction HTML.
+            completed = subprocess.run([sys.executable, "-I", "-B", str(Path(__file__).with_name("_fetch_worker.py"))],
+                                       input=payload, capture_output=True, text=True, encoding="utf-8",
+                                       env={}, timeout=duration, check=False)
+        except subprocess.TimeoutExpired as error:
+            raise TimeoutError("Durée maximale du GET dépassée") from error
+        if completed.returncode != 0:
+            raise ValueError("Processus GET arrêté avant son résultat")
+        value = json.loads(completed.stdout)
+        if value["status"] != "ok":
+            raise ValueError(value["error"])
+        document = Document(**{**value["document"], "links": tuple(tuple(link) for link in value["document"]["links"])})
+        self.add(document)
+        return self.read(document.id, 0, self.limits.max_read_chars, tool="get")
+
+    def _fetch_document(self, url: str) -> Document:
+        """Exécuté par le helper de confiance, jamais dans le worker Python généré."""
         url = self.check_url(url)
         opener = build_opener(CheckedRedirect(self.check_url))
         request = Request(url, headers={"User-Agent": "SLM-etudiant/0.1", "Accept-Encoding": "identity"})
@@ -157,10 +242,8 @@ class ToolSession:
                 raise ValueError("Page HTML trop volumineuse")
             charset = response.headers.get_content_charset() or "utf-8"
         html = raw.decode(charset, errors="strict")
-        document = extract_page(html, final_url, retrieved_at=datetime.now(timezone.utc).isoformat(),
-                                max_chars=self.limits.max_document_chars)
-        self.add(document)
-        return self.read(document.id, 0, self.limits.max_read_chars, tool="fetch")
+        return extract_page(html, final_url, retrieved_at=datetime.now(timezone.utc).isoformat(),
+                            max_chars=self.limits.max_document_chars)
 
     def read(self, document_id: str, start: int, length: int, *, tool: str = "read") -> ToolResult:
         document = self.documents[document_id]
@@ -172,8 +255,8 @@ class ToolSession:
         if available < 1:
             raise ValueError("Métadonnées trop longues pour le budget de résultat")
         end = min(start + length, start + available, len(document.content))
-        return ToolResult(tool, "ok", document.content[start:end], document.id, document.url,
-                          document.title[:200], start, end, len(document.content), end < len(document.content))
+        return replace(envelope, content=document.content[start:end], next_start=end,
+                       truncated=end < len(document.content))
 
     def grep(self, document_id: str, query: str) -> ToolResult:
         document = self.documents[document_id]

@@ -11,7 +11,7 @@ import struct
 from typing import Sequence
 
 from scrapping.corpus import rows
-from slm.protocol import Call, SPECIAL_TOKENS, encode_call, encode_message
+from slm.protocol import SPECIAL_TOKENS, encode_python, encode_message
 
 
 class LocalCodec:
@@ -81,24 +81,29 @@ def train_tokenizer(corpus: Path, destination: Path, *, vocab_size: int = 16384,
 def encode_record(codec: LocalCodec, row: dict) -> tuple[list[int], list[int]]:
     """Masque 1 sur les cibles de l'assistant ; zéro sur les autres rôles."""
     if "messages" not in row:
-        ids = codec.encode_text(row["text"]) + [codec.special_ids["<|eos|>"]]
+        ids = codec.encode_text(row["text"]) + [codec.special_ids["<|end_message|>"]]
         return ids, [1] * len(ids)
     ids: list[int] = []
     mask: list[int] = []
     for message in row["messages"]:
         role = message["role"]
         if "call" in message:
-            if role != "assistant":
-                raise ValueError("Seul l'assistant peut demander un outil")
-            call = message["call"]
-            part = [codec.special_ids["<|assistant|>"]] + encode_call(codec, Call(call["name"], tuple(call["arguments"])))
+            raise ValueError("Ancien format d'appel abandonné : fournir un champ python")
+        is_python = "python" in message
+        if is_python:
+            if role != "assistant" or "content" in message:
+                raise ValueError("Un bloc Python appartient uniquement à l'assistant, sans content")
+            part = [codec.special_ids["<|assistant|>"]] + encode_python(codec, message["python"])
             part.append(codec.special_ids["<|end_message|>"])
         else:
-            part = encode_message(codec, role, message["content"], answer=role == "assistant")
+            part = encode_message(codec, role, message["content"])
         ids.extend(part)
-        # L'hôte injecte le rôle et la fermeture du message. Le modèle s'arrête
-        # sur end_call/end_answer : ces deux marqueurs, eux, sont des cibles.
-        mask.extend(([0] + [1] * (len(part) - 2) + [0]) if role == "assistant" else [0] * len(part))
+        # Le rôle est injecté par l'hôte. Pour Python, end_message est aussi injecté ;
+        # pour une réponse, le modèle apprend à produire end_message lui-même.
+        if role == "assistant":
+            mask.extend([0] + [1] * (len(part) - 1 - int(is_python)) + ([0] if is_python else []))
+        else:
+            mask.extend([0] * len(part))
     return ids, mask
 
 

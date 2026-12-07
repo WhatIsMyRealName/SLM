@@ -40,13 +40,19 @@ max_html_bytes = 2097152
 max_document_chars = 500000
 max_result_chars = 3000
 max_read_chars = 2000
-max_calls = 8
+max_calls = 8 # Opérations médiées, cumulées sur la session.
+max_scripts = 8
+max_code_chars = 20000
+script_wall_seconds = 15.0
+script_cpu_seconds = 2
+script_memory_bytes = 268435456
+timezone = "Europe/Paris"
 max_documents = 64
 max_store_chars = 2000000
 
 [evaluation]
 # Cibles de décision proposées ; à réviser après le pilote.
-min_call_validity = 0.99
+min_script_validity = 0.99
 min_task_success = 0.80
 min_source_accuracy = 0.95
 target_tokens_per_second = 10
