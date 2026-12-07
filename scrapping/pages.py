@@ -221,7 +221,7 @@ def prepare_html(html: str, url: str) -> PreparedPage:
     return PreparedPage(str(root), str(footer_root), title or url, tuple(links.items()), extraction)
 
 
-def extract_page(html: str, url: str, *, retrieved_at: str = "", max_chars: int = 500_000) -> Document:
+def extract_page(html: str, url: str, *, retrieved_at: str = "", max_chars: int | None = None) -> Document:
     url = canonical_url(url)
     prepared = prepare_html(html, url)
     converter = MarkdownConverter(heading_style="ATX", autolinks=False, bullets="-", escape_misc=False)
@@ -231,6 +231,6 @@ def extract_page(html: str, url: str, *, retrieved_at: str = "", max_chars: int 
         content = "\n\n".join(part for part in (content, "## Informations complémentaires (pied de page)", footer) if part)
     if not content:
         raise ValueError("Aucun contenu exploitable après extraction")
-    if len(content) > max_chars:
+    if max_chars is not None and len(content) > max_chars:
         raise ValueError("Document trop long : refus explicite plutôt que troncature silencieuse")
     return Document(url, prepared.title, content, prepared.links, prepared.extraction, retrieved_at, footer)

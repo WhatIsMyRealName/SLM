@@ -27,7 +27,7 @@ TODO : connecter le décodage contraint au moteur de génération et implémente
 
 [Site à expliquer](https://ma-vie-etudiante.centralelille.fr/)
 
-Les modules d'extraction HTML et de préparation du corpus se trouvent dans `scrapping/pages.py` et `scrapping/corpus.py`. Les outils exécutés par l'agent restent dans `slm/tools.py` et réutilisent cette extraction. [scrapping/crawler.py](scrapping/crawler.py) implémente la collecte HTML bornée et sa reprise.
+Les modules d'extraction HTML et de préparation du corpus se trouvent dans `scrapping/pages.py` et `scrapping/corpus.py`. Les outils exécutés par l'agent restent dans `slm/tools.py` et réutilisent cette extraction. [scrapping/crawler.py](scrapping/crawler.py) implémente la collecte HTML et sa reprise.
 
 [scrapping/sources](scrapping/sources) contient les URL de départ proposées pour le corpus spécialisé : Centrale Lille, Étudiant.gouv, réseau des Crous, Crous de Lille, vie des campus de l'Université de Lille et Onisep. Une URL par ligne, sans configuration implicite de collecte. Cette liste ne modifie pas les domaines autorisés des outils de l'agent ; aucune collecte n'est déclenchée par sa présence.
 
@@ -38,16 +38,18 @@ Les modules d'extraction HTML et de préparation du corpus se trouvent dans `scr
 La commande suivante déclenche une véritable collecte ; la simple importation du module et les autres commandes de préparation n'en déclenchent pas :
 
 ```bash
-uv run --locked python -m slm crawl --sources scrapping/sources --output data/raw/crawl --max-pages-per-site 50 --max-depth 4 --delay 1
+uv run --locked python -m slm crawl --sources scrapping/sources --output data/raw/crawl
 ```
 
 Chaque URL de départ définit une frontière d'**hôte exact** et de port. Les liens externes, sous-domaines différents et changements de port sont exclus. Un départ HTTPS reste en HTTPS ; un départ HTTP peut passer au HTTPS standard sur le même hôte. Les redirections sont contrôlées **avant la requête vers leur cible**, y compris pour `robots.txt`. Plusieurs sites présents dans `sources` sont traités comme des collectes distinctes ; un lien de l'un vers l'autre n'élargit pas sa frontière.
 
 Le parcours se fait en largeur sur tous les chemins du même hôte, pas seulement sous le chemin de départ. La découverte utilise les liens HTML de toute la page, y compris les menus et le footer ; elle est indépendante de la sélection du texte destiné au corpus. Les fragments sont retirés, les paramètres de suivi `utm_*`, `fbclid` et `gclid` supprimés, et les paramètres restants conservés et triés pour limiter les doublons. Les URL de fichiers manifestement non HTML, dont les PDF, ne sont pas suivies ; les autres réponses non HTML sont refusées à réception des en-têtes.
 
-Le crawler n'effectue que des GET : aucun clic JavaScript, soumission de formulaire, connexion à un compte ou rendu de navigateur. Il consulte `robots.txt`, applique ses refus et son éventuel `Crawl-delay`. Un fichier absent en HTTP 404 autorise le parcours ; un 401/403 le refuse. Une autre erreur de lecture de `robots.txt` empêche la requête de page concernée et est journalisée.
+Le crawler n'effectue que des GET : aucun clic JavaScript, soumission de formulaire, connexion à un compte ou rendu de navigateur. Il ne consulte pas `robots.txt` et n'applique ni ses refus ni `Crawl-delay`. Aucun délai artificiel n'est ajouté entre les requêtes.
 
-Limites par défaut : **50 tentatives de pages par site**, profondeur **4** (graine à 0), **5 000 URL connues au total**, délai minimal **1 seconde** entre requêtes d'un même site, timeout réseau **10 secondes**, **2 Mio de HTML par page** et **500 000 caractères de Markdown par document**. Les refus et erreurs consomment aussi le budget de pages ; les requêtes de robots et les redirections s'y ajoutent, avec un nombre de redirections borné. Les limites sont configurables dans `crawl --help`.
+Le parcours n'a aucun plafond de pages, d'URL ou de profondeur, et aucune limite de taille du HTML ou de caractères du Markdown. Le timeout réseau reste de **10 secondes**, configurable avec `--timeout`. Les contrôles de périmètre, de type HTML et de boucles de redirection sont conservés, ainsi que la protection contre une imbrication HTML excessive dans le convertisseur récursif.
+
+Chaque URL dispose de **deux tentatives au maximum**, première requête comprise. Une erreur réseau ou HTTP temporaire (408, 429, 5xx) permet une seconde tentative ; les autres refus et les erreurs d'extraction sont définitifs. Une page réussie n'est pas retéléchargée. Le compteur est enregistré avant la requête et conservé lors de la reprise, y compris après interruption ; une requête interrompue consomme donc une tentative. Les redirections HTTP font partie de la même tentative et restent bornées pour éviter les boucles.
 
 Dans le répertoire de sortie :
 
@@ -57,7 +59,7 @@ Dans le répertoire de sortie :
 - `manifest.jsonl` décrit les pages extraites avec succès, sans doublons d'URL finale ;
 - `events.jsonl` expose les statuts, erreurs et chemins utiles, y compris les captures dont l'extraction a échoué.
 
-Relancer la même commande reprend les URL en attente sans retélécharger celles déjà traitées. Augmenter `--max-pages-per-site` permet de poursuivre après atteinte du budget. Les sources et la profondeur doivent rester identiques ; choisir un nouveau répertoire pour une nouvelle collecte ou pour réessayer les URL en erreur. Une interruption au milieu d'une page la laisse à reprendre, et les exports sont régénérés depuis la base.
+Relancer la même commande reprend les URL en attente sans retélécharger celles déjà traitées. Les sources doivent rester identiques. Les anciens répertoires créés avec le crawler borné ne sont pas repris : utiliser un nouveau répertoire de sortie, car ils peuvent contenir des pages dont les liens n'ont pas été découverts. Les exports sont régénérés depuis la base ; `events.jsonl` inclut le nombre de tentatives de chaque URL.
 
 La licence est notée `unknown` dans le manifeste : la collecte ne vérifie ni n'invente les droits de réutilisation. Avant l'intégration au corpus, renseigner la provenance et les conditions réelles, revoir les regroupements de variantes et contrôler les extractions. Le crawler ne déclenche ni tokenisation ni entraînement. Les tests réseau utilisent des serveurs HTTP temporaires sur `127.0.0.1`, sans collecte des sites sources.
 
@@ -110,7 +112,7 @@ La chaîne comporte **deux étapes distinctes**, implémentées dans [scrapping/
 1. **Préparer le HTML avec [BeautifulSoup](https://www.crummy.com/software/BeautifulSoup/bs4/doc/)**, avec le parseur `html.parser` : retirer les éléments inutiles, sélectionner les régions utiles, résoudre les liens relatifs et retirer les attributs de présentation et d'action. Les métadonnées cachées du thème Avada (auteur, date et titre dupliqué) sont retirées ; leur titre peut servir de titre principal si aucun H1 visible n'existe. Une ancre vide de carte Avada est déplacée dans son libellé visible seulement si l'association est sans ambiguïté ; sinon, son URL reste visible. Les liens sans texte utilisent leur libellé accessible, leur titre ou leur URL. Avant cet ajout, une ancre vide peut être retirée si son parent immédiat ne contient que le texte exact de ce libellé et contient déjà un lien textuel vers exactement la même URL résolue. Cette règle ne dépend ni du thème ni du contenu : elle conserve les textes existants, les liens vers des cibles différentes et les cas ambigus.
 2. **Convertir ce HTML nettoyé avec [Markdownify](https://github.com/matthewwithanm/python-markdownify)** : titres ATX, listes, tableaux et liens Markdown. La bibliothèque gère le rendu ; les règles propres au site restent dans la préparation du DOM. `prepare_html` expose les régions nettoyées pour permettre leur inspection avant conversion.
 
-Les deux bibliothèques sont des dépendances obligatoires et leurs versions sont verrouillées dans `uv.lock`. Aucun JavaScript n'est exécuté et la visibilité définie dans les feuilles CSS externes n'est pas calculée. Les tableaux complexes avec cellules fusionnées nécessitent encore une revue de fidélité. Une extraction vide, trop profondément imbriquée ou trop volumineuse est refusée explicitement.
+Les deux bibliothèques sont des dépendances obligatoires et leurs versions sont verrouillées dans `uv.lock`. Aucun JavaScript n'est exécuté et la visibilité définie dans les feuilles CSS externes n'est pas calculée. Les tableaux complexes avec cellules fusionnées nécessitent encore une revue de fidélité. Une extraction vide ou trop profondément imbriquée est refusée explicitement. L'extraction locale et le crawler ne plafonnent pas la longueur du Markdown ; les outils de consultation de l'agent conservent leurs propres budgets.
 
 Avant la collecte à grande échelle, comparer manuellement HTML affiché et Markdown sur **30 à 50 pages autorisées** couvrant accueil, cartes de services, démarches, FAQ, actualités et tableaux. Vérifier la présence de chaque rubrique utile, l'association titre/texte et les liens ; adapter les règles au site observé. Les tests automatisés portent sur des fixtures locales. Une comparaison a aussi été effectuée sur les **deux captures déjà collectées**, sans nouvelle requête réseau :
 

@@ -19,13 +19,7 @@ def main() -> None:
     crawler = commands.add_parser("crawl", help="Collecter les pages HTML sur les sites des URL de départ")
     crawler.add_argument("--sources", type=Path, default=Path("scrapping/sources"))
     crawler.add_argument("--output", type=Path, required=True)
-    crawler.add_argument("--max-pages-per-site", type=int, default=50)
-    crawler.add_argument("--max-depth", type=int, default=4)
-    crawler.add_argument("--max-urls", type=int, default=5000)
-    crawler.add_argument("--delay", type=float, default=1.0)
     crawler.add_argument("--timeout", type=float, default=10.0)
-    crawler.add_argument("--max-html-bytes", type=int, default=2_097_152)
-    crawler.add_argument("--max-document-chars", type=int, default=500_000)
     tokenizer = commands.add_parser("tokenizer", help="Entraîner le BPE sur un corpus local")
     tokenizer.add_argument("corpus", type=Path)
     tokenizer.add_argument("output", type=Path)
@@ -65,9 +59,7 @@ def main() -> None:
             print(json.dumps(clean_manifest(args.manifest, args.output)))
         elif args.command == "crawl":
             from scrapping.crawler import CrawlLimits, crawl
-            limits = CrawlLimits(max_pages_per_site=args.max_pages_per_site, max_depth=args.max_depth,
-                                 max_urls=args.max_urls, delay_seconds=args.delay, timeout_seconds=args.timeout,
-                                 max_html_bytes=args.max_html_bytes, max_document_chars=args.max_document_chars)
+            limits = CrawlLimits(timeout_seconds=args.timeout)
             print(json.dumps(crawl(args.sources, args.output, limits=limits)))
         elif args.command == "tokenizer":
             from slm.tokenization import train_tokenizer
