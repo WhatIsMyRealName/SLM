@@ -2,12 +2,29 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from hashlib import sha256
 import json
 from pathlib import Path
-from typing import Iterator
+import re
+from tempfile import TemporaryDirectory
+from typing import Iterator, TextIO
+from urllib.parse import urlsplit
 
-from scrapping.pages import extract_page
+from scrapping.pages import Document, extract_page
+
+
+@contextmanager
+def new_corpus(destination: Path) -> Iterator[TextIO]:
+    """Ne publier le JSONL qu'après validation complète et fermeture du fichier."""
+    if destination.exists():
+        raise ValueError(f"{destination} existe déjà")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=destination.parent) as tmp:
+        path = Path(tmp) / destination.name
+        with path.open("x", encoding="utf-8") as output:
+            yield output
+        path.rename(destination)
 
 
 def rows(path: Path) -> Iterator[dict]:
@@ -28,6 +45,29 @@ def split_for(group: str) -> str:
     return "train" if bucket < 96 else "validation" if bucket < 98 else "test"
 
 
+MENU_LINK = re.compile(r"- (?:\[[^\]]+\]\(https?://[^)]+\)|<https?://[^>]+>)")
+
+
+def training_text(document: Document, seen_menus: set[tuple[str, str]]) -> str:
+    """Ne répéter qu’une fois les listes de navigation identiques du même hôte."""
+    if not document.footer:
+        return document.content
+    host = urlsplit(document.url).netloc
+    kept = []
+    for block in document.footer.split("\n\n"):
+        lines = block.splitlines()
+        if len(lines) > 1 and all(MENU_LINK.fullmatch(line) for line in lines):
+            key = (host, sha256(block.encode()).hexdigest())
+            if key in seen_menus:
+                continue
+            seen_menus.add(key)
+        kept.append(block)
+    prefix = document.content.removesuffix(document.footer)
+    if not kept:
+        return prefix.rstrip().rsplit("\n\n", 1)[0]
+    return prefix + "\n\n".join(kept)
+
+
 def clean_manifest(manifest: Path, destination: Path) -> dict[str, int]:
     """Manifest : path, url, split_group, source, license, retrieved_at.
 
@@ -36,8 +76,8 @@ def clean_manifest(manifest: Path, destination: Path) -> dict[str, int]:
     """
     counts = {"train": 0, "validation": 0, "test": 0, "duplicates": 0}
     seen: set[str] = set()
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with destination.open("x", encoding="utf-8") as output:
+    menus: dict[str, set[tuple[str, str]]] = {split: set() for split in ("train", "validation", "test")}
+    with new_corpus(destination) as output:
         for row in rows(manifest):
             for key in ("path", "url", "split_group", "source", "license", "retrieved_at"):
                 if not isinstance(row.get(key), str) or not row[key].strip():
@@ -50,7 +90,9 @@ def clean_manifest(manifest: Path, destination: Path) -> dict[str, int]:
             seen.add(document.content_hash)
             split = split_for(row["split_group"])
             record = {**document.to_dict(), "split": split, "split_group": row["split_group"],
-                      "source": row["source"], "license": row["license"], "text": document.content}
+                      "source": row["source"], "license": row["license"], "text": training_text(document, menus[split])}
             output.write(json.dumps(record, ensure_ascii=False) + "\n")
             counts[split] += 1
+        if not seen:
+            raise ValueError("Aucune capture dans le manifeste")
     return counts

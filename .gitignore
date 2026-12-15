@@ -10,3 +10,7 @@ data/raw/
 data/processed/
 data/tokens/
 data/tokenizer.json
+data/general/*/*
+!data/general/*/.gitkeep
+data/specific/sources/*
+!data/specific/sources/.gitkeep
