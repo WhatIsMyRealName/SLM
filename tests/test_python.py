@@ -249,8 +249,8 @@ class PythonEvaluationTests(LocalFiles):
     def test_scores_require_successful_operations_and_supported_citations(self):
         reference = {"id": "a", "required_operations": ["date"], "required_urls": [URL], "supported_urls": [URL]}
         ref = self.write_rows("ref.jsonl", reference)
-        valid = {"id": "a", "operations": [{"name": "date", "status": "ok"}], "urls": [URL]}
-        for changes, success, accuracy in (({}, 1, 1), ({"operations": []}, 0, 1),
+        valid = {"id": "a", "answer": "Le 7 décembre.", "operations": [{"name": "date", "status": "ok"}], "urls": [URL]}
+        for changes, success, accuracy in (({}, 1, 1), ({"answer": " "}, 0, 1), ({"operations": []}, 0, 1),
                                            ({"operations": [{"name": "date", "status": "error"}]}, 0, 1),
                                            ({"urls": []}, 0, None),
                                            ({"urls": [URL, "https://example.org/invente"]}, 0, 0.5)):
@@ -259,6 +259,13 @@ class PythonEvaluationTests(LocalFiles):
                 scores = score_predictions(ref, pred)
                 self.assertEqual(scores["task_success_proxy"], success)
                 self.assertEqual(scores["source_accuracy_proxy"], accuracy)
+
+    def test_scoring_rejects_vacuous_or_malformed_criteria(self):
+        pred = self.write_rows("pred.jsonl", {"id": "a", "answer": "OK"})
+        for fields in ({}, {"required_terms": "OK"}, {"required_terms": [""]},
+                       {"required_operations": ["inconnue"]}, {"required_urls": [URL]}):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                score_predictions(self.write_rows("ref.jsonl", {"id": "a", **fields}), pred)
 
     def test_global_return_is_not_a_valid_script(self):
         with self.assertRaises(SyntaxError):

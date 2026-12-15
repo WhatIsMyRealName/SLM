@@ -142,6 +142,25 @@ class ToolTests(DocumentSession):
         self.assertIn("Logement", found.content)
         self.assertEqual(self.session.grep(self.document.id, ".*").status, "not_found")
 
+    def test_short_search_results_still_include_the_hit(self):
+        doc = replace(self.document, content="Texte " * 60 + "Cible unique")
+        self.session.add(doc)
+        self.session.limits = replace(self.session.limits, max_read_chars=32)
+        hit = self.session.grep(doc.id, "Cible")
+        self.assertIn("Cible", hit.content)
+        result = self.session.search("unique")
+        self.assertIn(doc.id, result.content)
+        self.assertTrue(result.truncated)
+        self.assertLessEqual(len(result.content), 32)
+        self.session.limits = replace(self.session.limits, max_read_chars=3)
+        with self.assertRaisesRegex(ValueError, "Budget"):
+            self.session.grep(doc.id, "Cible")
+
+    def test_tool_url_with_spaces_and_accents(self):
+        escaped = URL + "/%C3%A9t%C3%A9%201"
+        self.assertEqual(self.session.check_url(URL + "/été 1"), escaped)
+        self.assertEqual(self.session.check_url(escaped), escaped)
+
     def test_fetch_network_is_not_called_for_bad_urls(self):
         with patch("slm.tools.subprocess.run") as downloader:
             for url in ("http://ma-vie-etudiante.centralelille.fr/", "https://example.com/", "https://ma-vie-etudiante.centralelille.fr:444/"):
@@ -198,6 +217,21 @@ class ToolTests(DocumentSession):
 
 
 class PreparationTests(LocalFiles):
+    def test_failed_clean_can_be_retried_without_publishing_partial_rows(self):
+        destination = self.root / "corpus.jsonl"
+        row = dict(path="page.html", url=URL, split_group="g", source="fixture",
+                   license="fixture", retrieved_at="2026-12-15")
+        (self.root / row["path"]).write_text("<main>Texte valide</main>")
+        for records in ([], [row, {}]):
+            with self.assertRaises(ValueError):
+                clean_manifest(self.write_rows("manifest.jsonl", *records), destination)
+            self.assertFalse(destination.exists())
+        manifest = self.write_rows("manifest.jsonl", row)
+        clean_manifest(manifest, destination)
+        self.assertIn("Texte valide", destination.read_text())
+        with self.assertRaisesRegex(ValueError, "existe déjà"):
+            clean_manifest(manifest, destination)
+
     def test_incomplete_checkpoint_does_not_replace_previous_one(self):
         from types import SimpleNamespace
         import sys
@@ -238,6 +272,23 @@ class PreparationTests(LocalFiles):
         self.assertLess(learning_rate(0, cfg), learning_rate(99, cfg))
         self.assertAlmostEqual(learning_rate(100, cfg), 0.001)
         self.assertAlmostEqual(learning_rate(1000, cfg), 0.0001)
+
+    def test_training_deduplicates_only_repeated_footer_navigation(self):
+        footer = '''<footer><ul><li><a href="/a">A</a></li><li><a href="/b">B</a></li></ul>
+            <p><a href="mailto:test@example.org">Contact</a></p></footer>'''
+        manifest_rows = []
+        for n in range(2):
+            name = f"page{n}.html"
+            (self.root / name).write_text(f"<main>Page {n}</main>" + footer)
+            manifest_rows.append({"path": name, "url": URL, "split_group": "pages", "source": "site",
+                                  "license": "fixture", "retrieved_at": "2026-12-14"})
+        path = self.root / "corpus.jsonl"
+        clean_manifest(self.write_rows("manifest.jsonl", *manifest_rows), path)
+        first, second = map(json.loads, path.read_text().splitlines())
+        self.assertIn("[A]", first["text"])
+        self.assertNotIn("[A]", second["text"])
+        self.assertIn("[A]", second["content"])
+        self.assertIn("[Contact]", second["text"])
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ import tomllib
 import time
 from zoneinfo import ZoneInfo
 from urllib.error import URLError
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from scrapping.pages import Document, canonical_url, extract_page
@@ -128,6 +128,7 @@ class ToolSession:
         parsed = urlsplit(url)
         if parsed.scheme != "https" or parsed.hostname not in self.limits.allowed_hosts or parsed.port not in {None, 443}:
             raise ValueError("URL hors du périmètre HTTPS autorisé")
+        url = quote(url, safe=":/?@!$&'()*+,;=%[]")
         if len(url) > 1024:
             raise ValueError("URL trop longue")
         return url
@@ -267,8 +268,14 @@ class ToolSession:
         if match is None:
             return ToolResult("grep", "not_found", "Aucune occurrence", document.id,
                               document.url, document.title[:200], total_chars=len(document.content))
+        length = min(self.limits.max_read_chars, len(query) + 600)
         start = max(0, match.start() - 150)
-        return self.read(document.id, start, min(self.limits.max_read_chars, len(query) + 600), tool="grep")
+        result = self.read(document.id, start, length, tool="grep")
+        if result.next_start < match.end():
+            result = self.read(document.id, match.start(), length, tool="grep")
+        if result.next_start < match.end():
+            raise ValueError("Budget de lecture insuffisant pour afficher la correspondance")
+        return result
 
     def search(self, query: str) -> ToolResult:
         terms = set(words(query))
@@ -280,10 +287,18 @@ class ToolSession:
                 scores[document_id] += 1 + min(count, 3)
         lines: list[str] = []
         truncated = False
+        available = min(self.limits.max_read_chars,
+                        self.limits.max_result_chars - len(ToolResult("search", "ok", "").render()))
         for document_id in sorted(scores, key=lambda key: (-scores[key], key)):
             document = self.documents[document_id]
             line = f"- {document.id} | {document.title[:150]} | {document.url}\n  {document.content[:180]}"
-            if len("\n".join(lines + [line])) > self.limits.max_read_chars or len(lines) == 5:
+            if not lines and len(line) > available:
+                if available < len(document.id) + 2:
+                    raise ValueError("Budget de lecture insuffisant pour afficher un identifiant")
+                lines.append(line[:available])
+                truncated = True
+                break
+            if len("\n".join(lines + [line])) > available or len(lines) == 5:
                 truncated = True
                 break
             lines.append(line)
