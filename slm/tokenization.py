@@ -5,6 +5,7 @@ from __future__ import annotations
 from array import array
 from hashlib import sha256
 import json
+import re
 from pathlib import Path
 import sys
 import struct
@@ -41,13 +42,13 @@ class LocalCodec:
         return self.tokenizer.decode(list(ids), skip_special_tokens=False)
 
 
-def train_tokenizer(corpus: Path, destination: Path, *, vocab_size: int = 16384,
+def train_tokenizer(corpus: Path, destination: Path, *, vocab_size: int = 32768,
                     max_bytes: int = 200_000_000) -> None:
     from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 
     if destination.exists():
         raise ValueError("Refus d'écraser un tokenizer existant")
-    if vocab_size < 256 + len(SPECIAL_TOKENS) or max_bytes < 1:
+    if not 256 + len(SPECIAL_TOKENS) <= vocab_size <= 65536 or max_bytes < 1:
         raise ValueError("Taille de vocabulaire ou budget d'échantillonnage invalide")
 
     def texts():
@@ -56,12 +57,15 @@ def train_tokenizer(corpus: Path, destination: Path, *, vocab_size: int = 16384,
             if row["split"] != "train":
                 continue
             # L'ordre du corpus doit être mélangé entre sources en amont.
-            text = row["text"]
+            text = row.get("text")
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError("Texte d’entraînement absent ou vide")
             raw = text.encode("utf-8")[:max_bytes - consumed]
             text = raw.decode("utf-8", errors="ignore")
+            if not text:
+                break
             consumed += len(raw)
-            if text:
-                yield text
+            yield text
             if consumed >= max_bytes:
                 break
         if consumed == 0:
@@ -81,12 +85,22 @@ def train_tokenizer(corpus: Path, destination: Path, *, vocab_size: int = 16384,
 def encode_record(codec: LocalCodec, row: dict) -> tuple[list[int], list[int]]:
     """Masque 1 sur les cibles de l'assistant ; zéro sur les autres rôles."""
     if "messages" not in row:
+        if not isinstance(row.get("text"), str) or not row["text"].strip():
+            raise ValueError("Document sans texte")
         ids = codec.encode_text(row["text"]) + [codec.special_ids["<|end_message|>"]]
         return ids, [1] * len(ids)
     ids: list[int] = []
     mask: list[int] = []
-    for message in row["messages"]:
-        role = message["role"]
+    messages = row["messages"]
+    if not isinstance(messages, list) or not messages:
+        raise ValueError("Dialogue sans messages")
+    expected = "user"
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            raise ValueError("Message invalide")
+        role = message.get("role")
+        if role != expected and not (index == 0 and role == "system"):
+            raise ValueError(f"Dialogue invalide au message {index + 1}, rôle attendu : {expected}")
         if "call" in message:
             raise ValueError("Ancien format d'appel abandonné : fournir un champ python")
         is_python = "python" in message
@@ -95,8 +109,12 @@ def encode_record(codec: LocalCodec, row: dict) -> tuple[list[int], list[int]]:
                 raise ValueError("Un bloc Python appartient uniquement à l'assistant, sans content")
             part = [codec.special_ids["<|assistant|>"]] + encode_python(codec, message["python"])
             part.append(codec.special_ids["<|end_message|>"])
+            expected = "tool"
         else:
+            if not isinstance(message.get("content"), str) or not message["content"].strip():
+                raise ValueError("Message sans contenu")
             part = encode_message(codec, role, message["content"])
+            expected = "assistant" if role in {"user", "tool"} else "user"
         ids.extend(part)
         # Le rôle est injecté par l'hôte. Pour Python, end_message est aussi injecté ;
         # pour une réponse, le modèle apprend à produire end_message lui-même.
@@ -104,6 +122,8 @@ def encode_record(codec: LocalCodec, row: dict) -> tuple[list[int], list[int]]:
             mask.extend([0] + [1] * (len(part) - 1 - int(is_python)) + ([0] if is_python else []))
         else:
             mask.extend([0] * len(part))
+    if expected != "user" or len(messages) < 2:
+        raise ValueError("Dialogue incomplet, réponse finale attendue")
     return ids, mask
 
 
@@ -115,7 +135,30 @@ def file_hash(path: Path) -> str:
     return digest.hexdigest()
 
 
-def prepare_tokens(corpus: Path, tokenizer_path: Path, destination: Path) -> dict:
+def document_sizes(codec: LocalCodec, text: str, size: int, length: int) -> list[int]:
+    """Conserver les tokens exacts, préférer une coupure avant un titre pour les longues pages."""
+    if size <= length:
+        return [size]
+    from bisect import bisect_right
+
+    offsets = codec.tokenizer.encode(text, add_special_tokens=False).offsets
+    starts = [start for start, _ in offsets]
+    boundaries = [bisect_right(starts, m.start() - 1) for m in re.finditer(r"(?m)^#{1,6} ", text)]
+    parts = []
+    pos = 0
+    while size - pos > length:
+        end = min(pos + length, size - 2)
+        i = bisect_right(boundaries, end)
+        if i and boundaries[i - 1] - pos >= length // 2:
+            end = boundaries[i - 1]
+        parts.append(end - pos)
+        pos = end
+    return [*parts, size - pos]
+
+
+def prepare_tokens(corpus: Path, tokenizer_path: Path, destination: Path, *, pack_length: int | None = None) -> dict:
+    if pack_length is not None and pack_length < 4:
+        raise ValueError("Taille de regroupement minimale de quatre tokens")
     codec = LocalCodec(tokenizer_path)
     if codec.tokenizer.get_vocab_size() > 65536:
         raise ValueError("Le format uint16 limite le vocabulaire à 65 536 tokens")
@@ -123,6 +166,7 @@ def prepare_tokens(corpus: Path, tokenizer_path: Path, destination: Path) -> dic
     # Un seul parcours du corpus, écritures séquentielles ; pas de corpus entier en RAM.
     from contextlib import ExitStack
     counts = {split: 0 for split in ("train", "validation", "test")}
+    pending = dict.fromkeys(counts, 0)
     kind: str | None = None
     groups: dict[str, str] = {}
     fingerprints: dict[str, str] = {}
@@ -135,7 +179,9 @@ def prepare_tokens(corpus: Path, tokenizer_path: Path, destination: Path) -> dic
             if kind is not None and kind != row_kind:
                 raise ValueError("Préparer préentraînement et dialogues SFT dans deux répertoires distincts")
             kind = row_kind
-            split = row["split"]
+            if pack_length and kind == "sft":
+                raise ValueError("Les dialogues sont déjà indexés séparément")
+            split = row.get("split")
             if split not in outputs:
                 raise ValueError("Lot de données inconnu")
             group = row.get("split_group")
@@ -153,11 +199,29 @@ def prepare_tokens(corpus: Path, tokenizer_path: Path, destination: Path) -> dic
                 values.byteswap()
             outputs[split][0].write(values.tobytes())
             outputs[split][1].write(bytes(mask))
-            outputs[split][2].write(struct.pack("<QQ", counts[split], len(ids)))
-            counts[split] += len(ids)
+            if pack_length:
+                if len(ids) < 2:
+                    raise ValueError("Document vide")
+                for size in document_sizes(codec, row["text"], len(ids), pack_length):
+                    if pending[split] + size > pack_length:
+                        start = counts[split] - pending[split]
+                        outputs[split][2].write(struct.pack("<QQ", start, pending[split]))
+                        pending[split] = 0
+                    pending[split] += size
+                    counts[split] += size
+            else:
+                outputs[split][2].write(struct.pack("<QQ", counts[split], len(ids)))
+                counts[split] += len(ids)
+        if kind is None:
+            raise ValueError("Corpus vide")
+        for split, size in pending.items():
+            if size:
+                outputs[split][2].write(struct.pack("<QQ", counts[split] - size, size))
     metadata = {"counts": counts, "vocab_size": codec.tokenizer.get_vocab_size(),
                 "special_ids": codec.special_ids, "tokenizer_sha256": file_hash(tokenizer_path),
                 "corpus_sha256": file_hash(corpus), "format": "uint16-le+uint8-mask", "kind": kind,
                 "files": {path.name: file_hash(path) for path in sorted(destination.iterdir())}}
+    if pack_length:
+        metadata["pack_length"] = pack_length
     (destination / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     return metadata

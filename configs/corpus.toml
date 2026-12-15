@@ -1,0 +1,24 @@
+[files]
+fineweb = "data/general/fineweb/corpus.jsonl"
+wikipedia = "data/general/wikipedia/corpus.jsonl"
+students = "data/processed/students.jsonl"
+web = "data/processed/wiki-pages.jsonl"
+examples = "data/processed/sft.jsonl"
+
+# Parts en octets UTF-8 pour le BPE, en tokens pour les autres mélanges.
+[bpe]
+fineweb = 55
+wikipedia = 25
+students = 10
+web = 5
+examples = 5
+
+[general]
+fineweb = 75
+wikipedia = 25
+
+[specialization]
+students = 50
+web = 20
+fineweb = 20
+wikipedia = 10
