@@ -64,16 +64,33 @@ class CrawlerTests(LocalFiles):
         links = discover_links('<base href="/services/"><nav><a href="a">A</a></nav><a href="https://other.test">X</a><a href="guide.pdf">PDF</a>', "https://example.org/", site)
         self.assertEqual(links, ["https://example.org/services/a"])
 
-    def test_internal_crawl_ignores_robots_and_checks_external_redirect(self):
+    def test_unicode_links_are_fetched_once(self):
+        routes = {"/": html('<base href="https://["><a href="/été 1">A</a><a href="/%C3%A9t%C3%A9%201">B</a>'),
+                  "/%C3%A9t%C3%A9%201": html("<main>Calendrier</main>")}
+        with website(routes) as (root, requests):
+            self.assertEqual(self.run_crawl(root)["counts"], {"ok": 2})
+            self.assertEqual(requests, ["/", "/%C3%A9t%C3%A9%201"])
+
+    def test_failed_redirect_does_not_overwrite_valid_capture(self):
+        replies = iter([html("<main>Première capture</main>"), html("<main></main>")])
+        routes = {"/": html('<a href="/page">Page</a><a href="/alias">Autre lien</a>'),
+                  "/alias": (302, {"Location": "/page"}, ""), "/page": lambda: next(replies)}
+        with website(routes) as (root, _):
+            self.assertEqual(self.run_crawl(root)["counts"], {"ok": 2, "error": 1})
+            folder = self.root / "crawl"
+            records = [json.loads(line) for line in (folder / "manifest.jsonl").read_text().splitlines()]
+            page, = [r for r in records if r["url"] == root + "/page"]
+            self.assertIn("Première capture", (folder / page["path"]).read_text())
+
+    def test_internal_crawl_checks_external_redirect(self):
         external_routes = {"/": html("<main>Externe</main>")}
         with website(external_routes) as (external, external_requests):
             routes = {
-                "/robots.txt": (200, {"Content-Type": "text/plain"}, "User-agent: *\nDisallow: /private\nCrawl-delay: 600\n"),
                 "/": html(f'''<nav><a href="/services">Services</a></nav><main><h1>Accueil</h1>
-                    <a href="/services?utm_source=test#x">Doublon</a><a href="/private">Interdit</a>
+                    <a href="/services?utm_source=test#x">Doublon</a><a href="/suite">Suite</a>
                     <a href="{external}/">Externe</a><a href="/redirect">Redirection</a>
                     <a href="/guide.pdf">PDF</a></main><footer><a href="/contact">Contact</a></footer>'''),
-                "/private": html("<main>Accessible</main>"),
+                "/suite": html("<main>Accessible</main>"),
                 "/services": html('<main><h1>Services</h1><button>Aide au logement</button></main>'),
                 "/contact": html('<main>Contact scolarité</main>'),
                 "/redirect": (302, {"Location": external + "/"}, ""),
@@ -81,8 +98,7 @@ class CrawlerTests(LocalFiles):
             with website(routes) as (root, requests):
                 result = self.run_crawl(root)
                 self.assertEqual(result["counts"], {"ok": 4, "error": 1})
-                self.assertIn("/private", requests)
-                self.assertNotIn("/robots.txt", requests)
+                self.assertIn("/suite", requests)
                 self.assertNotIn("/guide.pdf", requests)
                 self.assertEqual(requests.count("/services"), 1)
                 self.assertFalse(external_requests)
@@ -105,14 +121,12 @@ class CrawlerTests(LocalFiles):
             self.assertEqual(requests.count("/"), 1)
             self.assertEqual(len((self.root / "crawl/manifest.jsonl").read_text().splitlines()), 3)
 
-    def test_redirect_ignores_robots_disallow(self):
-        routes = {"/robots.txt": (200, {}, "User-agent: *\nDisallow: /private\n"),
-                  "/": (302, {"Location": "/private"}, ""), "/private": html("<main>secret</main>")}
+    def test_redirect_stays_on_site(self):
+        routes = {"/": (302, {"Location": "/suite"}, ""), "/suite": html("<main>Suite</main>")}
         with website(routes) as (root, requests):
             result = self.run_crawl(root)
             self.assertEqual(result["counts"], {"ok": 1})
-            self.assertIn("/private", requests)
-            self.assertNotIn("/robots.txt", requests)
+            self.assertIn("/suite", requests)
 
     def test_unlimited_crawl_depth_and_non_html_response(self):
         routes = {"/": html('<main><a href="/file">Fichier</a><a href="/a">A</a></main>'),

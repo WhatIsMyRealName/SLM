@@ -1,4 +1,4 @@
-"""Collecte HTML sans quota, par hôte exact, avec file persistante et export local.
+"""Collecte HTML à périmètre configurable, par hôte exact, avec file persistante et export local.
 
 Aucune action au chargement du module. Seul crawl() effectue des requêtes GET.
 """
@@ -12,14 +12,16 @@ from hashlib import sha256
 from html.parser import HTMLParser
 from http.client import HTTPException
 import json
+import math
 from pathlib import Path
 import re
 import sqlite3
+import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from scrapping.pages import canonical_url, extract_page
+from scrapping.pages import canonical_url, extract_page, resolve_link
 
 USER_AGENT = "SLM-etudiant/0.1"
 ASSETS = {".pdf", ".zip", ".gz", ".jpg", ".jpeg", ".png", ".gif", ".svg", ".webp", ".ico", ".css", ".js", ".mp3", ".mp4", ".woff", ".woff2", ".doc", ".docx", ".xls", ".xlsx"}
@@ -37,7 +39,8 @@ def normalize_url(url: str) -> str:
             host += f":{parsed.port}"
     query = [(key, value) for key, value in parse_qsl(parsed.query, keep_blank_values=True)
              if not key.casefold().startswith("utm_") and key.casefold() not in {"fbclid", "gclid"}]
-    return urlunsplit((parsed.scheme, host, parsed.path, urlencode(sorted(query)), ""))
+    path = quote(parsed.path, safe="/%:@!$&'()*+,;=-._~")
+    return urlunsplit((parsed.scheme, host, path, urlencode(sorted(query)), ""))
 
 
 @dataclass(frozen=True)
@@ -79,10 +82,20 @@ class LinkParser(HTMLParser):
             self.base = values["href"]
 
 
+def document_group(url: str) -> str:
+    """Réunir les écritures échappées et Unicode d’un article entre export et site."""
+    parsed = urlsplit(url)
+    if parsed.hostname == "fr.wikipedia.org" and parsed.path.startswith("/wiki/"):
+        return "https://fr.wikipedia.org" + unquote(parsed.path).replace(" ", "_")
+    return normalize_url(url)
+
+
 def discover_links(html: str, url: str, site: Site) -> list[str]:
     parser = LinkParser()
     parser.feed(html)
-    base = urljoin(url, parser.base) if parser.base else url
+    base = resolve_link(url, parser.base) if parser.base else url
+    if urlsplit(base).scheme not in {"http", "https"}:
+        base = url
     links: dict[str, None] = {}
     for href in parser.hrefs:
         try:
@@ -97,9 +110,33 @@ def discover_links(html: str, url: str, site: Site) -> list[str]:
 @dataclass(frozen=True)
 class CrawlLimits:
     timeout_seconds: float = 10.0
+    max_depth: int | None = None
+    max_pages: int | None = None
+    max_links: int | None = None
+    delay: float = 0.0
+    wikipedia: bool = False
+
+    def check_path(self, url: str) -> str:
+        if self.wikipedia:
+            parsed = urlsplit(url)
+            path = unquote(parsed.path)
+            if (parsed.netloc != "fr.wikipedia.org" or parsed.scheme != "https" or parsed.query
+                    or not path.startswith("/wiki/") or not path[6:] or ":" in path or "/" in path[6:]):
+                raise ValueError("Seuls les articles de Wikipédia en français sont admis")
+        return url
 
     def validate(self) -> None:
-        if self.timeout_seconds <= 0:
+        if self.max_pages is not None and self.max_pages < 1:
+            raise ValueError("Nombre de pages invalide")
+        if self.max_links is not None and self.max_links < 1:
+            raise ValueError("Nombre de liens par page invalide")
+        if self.max_depth is not None and self.max_depth < 0:
+            raise ValueError("Profondeur invalide")
+        if self.wikipedia and (self.max_depth is None or self.max_pages is None):
+            raise ValueError("Wikipédia exige --max-depth et --max-pages")
+        if self.delay < 0 or not math.isfinite(self.delay):
+            raise ValueError("Délai entre requêtes invalide")
+        if self.timeout_seconds <= 0 or not math.isfinite(self.timeout_seconds):
             raise ValueError("Timeout du crawler invalide")
 
 
@@ -124,10 +161,19 @@ class SiteClient:
     def __init__(self, site: Site, limits: CrawlLimits):
         self.site = site
         self.limits = limits
+        self.last_request = 0.0
+
+    def check_request(self, url: str) -> str:
+        url = self.limits.check_path(self.site.check(url))
+        remaining = self.last_request + self.limits.delay - time.monotonic()
+        if remaining > 0:
+            time.sleep(remaining)
+        self.last_request = time.monotonic()
+        return url
 
     def fetch(self, url: str) -> tuple[str, str]:
-        url = self.site.check(url)
-        opener = build_opener(CrawlRedirect(self.site.check))
+        url = self.check_request(url)
+        opener = build_opener(CrawlRedirect(self.check_request))
         with opener.open(Request(url, headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"}),
                          timeout=self.limits.timeout_seconds) as response:
             final_url = self.site.check(response.url)
@@ -157,6 +203,8 @@ def crawl(sources: Path, output: Path, *, limits: CrawlLimits | None = None) -> 
                               if line.strip() and not line.lstrip().startswith("#")))
     if not seeds:
         raise ValueError("Liste de sources vide")
+    for seed in seeds:
+        limits.check_path(seed)
     output.mkdir(parents=True, exist_ok=True)
     (output / "html").mkdir(exist_ok=True)
     (output / "documents").mkdir(exist_ok=True)
@@ -168,6 +216,11 @@ def crawl(sources: Path, output: Path, *, limits: CrawlLimits | None = None) -> 
         site = sites[key]
         owners.setdefault(site, key)
         seed_sites.append((seed, owners[site]))
+    sizes = dict.fromkeys(owners.values(), 0)
+    for _, key in seed_sites:
+        sizes[key] += 1
+        if limits.max_pages and sizes[key] > limits.max_pages:
+            raise ValueError("Plus de sources que de pages autorisées pour cet hôte")
     clients = {key: SiteClient(site, limits) for site, key in owners.items()}
     database = sqlite3.connect(output / "crawl.sqlite3")
     database.row_factory = sqlite3.Row
@@ -182,7 +235,10 @@ def crawl(sources: Path, output: Path, *, limits: CrawlLimits | None = None) -> 
             );
             CREATE INDEX IF NOT EXISTS pending_pages ON pages(status, id);
         ''')
-        identity = json.dumps({"seeds": seeds, "attempts_per_page": 2}, sort_keys=True)
+        identity = json.dumps({"seeds": seeds, "attempts_per_page": 2, "depth": limits.max_depth,
+                               "pages": limits.max_pages, "links": limits.max_links,
+                               "wiki": limits.wikipedia},
+                              sort_keys=True)
         stored = database.execute("SELECT value FROM metadata WHERE key='identity'").fetchone()
         if stored and stored[0] != identity:
             raise ValueError("Sources ou format de collecte différents : choisir un autre répertoire de collecte")
@@ -191,6 +247,7 @@ def crawl(sources: Path, output: Path, *, limits: CrawlLimits | None = None) -> 
         for seed, site in seed_sites:
             database.execute("INSERT OR IGNORE INTO pages(url,site,depth) VALUES (?,?,0)", (seed, site))
         database.commit()
+        sizes.update(database.execute("SELECT site, count(*) FROM pages GROUP BY site"))
         while True:
             row = database.execute("SELECT * FROM pages WHERE status='pending' ORDER BY id LIMIT 1").fetchone()
             if row is None:
@@ -211,25 +268,36 @@ def crawl(sources: Path, output: Path, *, limits: CrawlLimits | None = None) -> 
                 final_url, html = clients[key].fetch(url)
                 fetched = True
                 result["final_url"] = final_url
-                stem = sha256(final_url.encode()).hexdigest()
+                # Deux URL demandées peuvent aboutir à la même cible avec des contenus différents.
+                stem = sha256(url.encode()).hexdigest()
                 result["html_path"] = f"html/{stem}.html"
                 write_atomic(output / result["html_path"], html)
                 # Découvrir même si l'extraction du contenu échoue ; ne pas
                 # confondre les liens de navigation et le texte du corpus.
-                for target in discover_links(html, final_url, clients[key].site):
-                    database.execute("INSERT OR IGNORE INTO pages(url,site,depth) VALUES (?,?,?)",
-                                     (target, key, row["depth"] + 1))
+                if limits.max_depth is None or row["depth"] < limits.max_depth:
+                    added = 0
+                    for target in discover_links(html, final_url, clients[key].site):
+                        if (limits.max_pages and sizes[key] >= limits.max_pages
+                                or limits.max_links and added >= limits.max_links):
+                            break
+                        try:
+                            limits.check_path(target)
+                        except ValueError:
+                            continue
+                        inserted = database.execute("INSERT OR IGNORE INTO pages(url,site,depth) VALUES (?,?,?)",
+                                                    (target, key, row["depth"] + 1))
+                        sizes[key] += inserted.rowcount
+                        added += inserted.rowcount
                 document = extract_page(html, final_url, retrieved_at=result["retrieved_at"])
                 result["document_path"] = f"documents/{stem}.json"
                 write_atomic(output / result["document_path"], json.dumps(document.to_dict(), ensure_ascii=False, indent=2))
                 result["status"] = "ok"
             except (ValueError, LookupError, OSError, URLError, HTTPException) as error:
                 result["error"] = str(error)[:500]
-                result["status"] = "blocked" if isinstance(error, PermissionError) else "error"
                 # Seuls les échecs réseau peuvent bénéficier d'une nouvelle requête.
                 transient = (isinstance(error, HTTPError) and (error.code in {408, 429} or 500 <= error.code < 600)
                              or isinstance(error, (OSError, URLError, HTTPException)) and not isinstance(error, HTTPError))
-                if not fetched and transient and row["attempts"] + 1 < 2:
+                if not fetched and transient and not isinstance(error, PermissionError) and row["attempts"] + 1 < 2:
                     result["status"] = "pending"
                 if isinstance(error, HTTPError):
                     error.close()
@@ -255,7 +323,7 @@ def export_results(database: sqlite3.Connection, output: Path) -> None:
         events.append(value)
         if row["status"] == "ok":
             records[row["final_url"]] = {"path": row["html_path"], "url": row["final_url"],
-                                         "split_group": row["final_url"], "source": urlsplit(row["final_url"]).hostname,
+                                         "split_group": document_group(row["final_url"]), "source": urlsplit(row["final_url"]).hostname,
                                          "license": "unknown", "retrieved_at": row["retrieved_at"]}
     write_atomic(output / "manifest.jsonl", "".join(json.dumps(value, ensure_ascii=False) + "\n" for value in records.values()))
     write_atomic(output / "events.jsonl", "".join(json.dumps(value, ensure_ascii=False) + "\n" for value in events))
