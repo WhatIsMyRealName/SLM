@@ -12,6 +12,28 @@ from tests.support import LocalFiles
 
 
 class TokenizerTests(LocalFiles):
+    def test_invalid_budget_and_incomplete_dialogues(self):
+        from slm.tokenization import LocalCodec, encode_record, train_tokenizer
+        corpus = self.write_rows("corpus.jsonl", {"split": "train", "text": "École"})
+        tokenizer = self.root / "tokenizer.json"
+        for options in ({"max_bytes": 1}, {"vocab_size": 65537}):
+            with self.assertRaises(ValueError):
+                train_tokenizer(corpus, tokenizer, **options)
+            self.assertFalse(tokenizer.exists())
+        train_tokenizer(corpus, tokenizer, vocab_size=280)
+        codec = LocalCodec(tokenizer)
+        user = dict(role="user", content="Quel jour ?")
+        script = dict(role="assistant", python="print(date())")
+        tool = dict(role="tool", content="2026-12-15")
+        final = dict(role="assistant", content="Le 15 décembre.")
+        system = dict(role="system", content="Réponds en français.")
+        for messages in ([], [system], [user], [user, script], [user, script, tool],
+                         [user, tool, final], [user, script, final], [user, dict(final, content=" ")]):
+            with self.subTest(messages=messages), self.assertRaises(ValueError):
+                encode_record(codec, {"messages": messages})
+        ids, mask = encode_record(codec, {"messages": [system, user, script, tool, final, user, final]})
+        self.assertEqual(len(ids), len(mask))
+
     def test_reserved_markers_remain_plain_in_external_text(self):
         from slm.tokenization import LocalCodec, train_tokenizer
         corpus = self.write_rows("corpus.jsonl", {"split": "train", "text": "Le logement et la santé. " * 20})
@@ -91,6 +113,12 @@ class TokenizerTests(LocalFiles):
 
 
 class ResumeTests(LocalFiles):
+    def test_benchmark_rejects_invalid_settings_before_loading_weights(self):
+        from slm.benchmark import benchmark
+        for options in ({"threads": 0}, {"rope_factor": float("inf")}, {"rope_factor": float("nan")}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                benchmark(self.root, self.root, self.root, lengths=[8], **options)
+
     def test_cpu_resume_matches_uninterrupted_run(self):
         from slm.tokenization import file_hash
         from slm.training import train
@@ -120,6 +148,7 @@ max_position_embeddings = 8
 tie_word_embeddings = true
 attention_dropout = 0.0
 [training]
+phase = "pretrain"
 seed = 42
 threads = 1
 sequence_length = 8

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 import time
 
@@ -13,8 +14,8 @@ def benchmark(checkpoint: Path, tokenizer: Path, prompt: Path, *, lengths: list[
               new_tokens: int = 128, threads: int = 12, device: str = "cpu", rope_factor: float = 1.0) -> list[dict]:
     import torch
 
-    if not lengths or min(lengths) < 1 or new_tokens < 2 or rope_factor < 1:
-        raise ValueError("Longueurs et facteur RoPE invalides")
+    if not lengths or min(lengths) < 1 or new_tokens < 2 or threads < 1 or not math.isfinite(rope_factor) or rope_factor < 1:
+        raise ValueError("Longueurs, nombre de threads ou facteur RoPE invalides")
     if device != "cpu" and not getattr(torch, device).is_available():
         raise ValueError("Backend indisponible")
     torch.set_num_threads(threads)
