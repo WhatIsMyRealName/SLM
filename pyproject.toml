@@ -22,10 +22,26 @@ slm = "slm.cli:main"
 include = ["slm*", "scrapping*"]
 
 [tool.setuptools.package-data]
-scrapping = ["sources"]
+scrapping = ["sources", "wikipedia-pages"]
+
+[dependency-groups]
+cpu = ["torch>=2.15,<3"]
+cuda = ["torch>=2.15,<3"]
+
+[tool.uv]
+default-groups = ["cpu"]
+conflicts = [[{ group = "cpu" }, { group = "cuda" }]]
 
 [tool.uv.sources]
-torch = { index = "pytorch-cpu" }
+torch = [
+    { index = "pytorch-cpu", group = "cpu" },
+    { index = "pytorch-cu132", group = "cuda", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
 
 [[tool.uv.index]]
 name = "pytorch-cpu"
