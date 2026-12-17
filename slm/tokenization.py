@@ -31,6 +31,9 @@ class LocalCodec:
         # tokenizers 0.22 : True fait passer les chaînes spéciales dans le modèle
         # BPE ordinaire au lieu de les convertir en identifiants réservés.
         self.tokenizer.encode_special_tokens = True
+        digits = "0123456789"
+        if len(self.tokenizer.encode(digits, add_special_tokens=False).ids) != len(digits):
+            raise ValueError("Tokenizer sans découpage chiffre par chiffre : le réentraîner")
 
     def encode_text(self, text: str) -> list[int]:
         ids = self.tokenizer.encode(text, add_special_tokens=False).ids
@@ -72,7 +75,12 @@ def train_tokenizer(corpus: Path, destination: Path, *, vocab_size: int = 32768,
             raise ValueError("Aucun texte d'entraînement")
 
     tokenizer = Tokenizer(models.BPE())
-    tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    # Un token par chiffre : même découpage pour tous les nombres et toutes les dates,
+    # quelle que soit leur fréquence dans le corpus.
+    tokenizer.pre_tokenizer = pre_tokenizers.Sequence([
+        pre_tokenizers.Digits(individual_digits=True),
+        pre_tokenizers.ByteLevel(add_prefix_space=False),
+    ])
     tokenizer.decoder = decoders.ByteLevel()
     trainer = trainers.BpeTrainer(vocab_size=vocab_size, min_frequency=2,
                                   special_tokens=list(SPECIAL_TOKENS),

@@ -287,6 +287,8 @@ Le préentraînement doit apprendre le français et la compréhension des textes
 ## 3. Entraîner, comparer et figer le tokenizer
 
 - [x] Implémenter [le BPE au niveau des octets](slm/tokenization.py) avec alphabet complet, lecture du lot `train` uniquement, limite par défaut de 200 millions d’octets et refus d’écraser un tokenizer existant.
+- [x] Découper les nombres en un token par chiffre avant le BPE (`Digits(individual_digits=True)`), pour que les nombres et les dates soient tous découpés de la même façon, quelle que soit leur fréquence. Le chargement refuse un tokenizer qui ne découpe pas les chiffres. L'espace qui précède un nombre devient un token distinct.
+- [ ] Mesurer sur l'échantillon BPE réel le surcoût du découpage par chiffre en tokens par caractère, en particulier sur les sorties d'outils, les dates et les montants.
 - [x] Réserver les huit marqueurs de rôles, fin de message, script Python et résultat d’outil. Vérifier avec un vrai BPE miniature que leur orthographe dans un texte externe ne crée aucun identifiant réservé.
 - [x] Mesurer la contribution des dialogues au BPE. Le texte utile des 3 251 dialogues d’entraînement, scripts et résultats compris, représente 1 969 573 octets sur les 10 000 000 visés à 5 % de 200 Mo. Mesure avant sélection par `mix`.
 - [ ] Décider après revue si la part des exemples doit être ajustée ou complétée par de nouveaux cas indépendants. Éviter la répétition des mêmes échanges pour atteindre une cible en octets.

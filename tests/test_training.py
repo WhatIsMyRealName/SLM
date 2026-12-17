@@ -34,6 +34,32 @@ class TokenizerTests(LocalFiles):
         ids, mask = encode_record(codec, {"messages": [system, user, script, tool, final, user, final]})
         self.assertEqual(len(ids), len(mask))
 
+    def test_numbers_use_one_token_per_digit(self):
+        from slm.tokenization import LocalCodec, train_tokenizer
+        corpus = self.write_rows("corpus.jsonl", {"split": "train", "text": "En 2026, le 17/12/2026 : 1234567 euros. " * 50})
+        train_tokenizer(corpus, self.root / "tokenizer.json", vocab_size=300)
+        codec = LocalCodec(self.root / "tokenizer.json")
+        for text in ("2026", "1234567", "17/12/2026", "2026-12-17"):
+            with self.subTest(text=text):
+                ids = codec.encode_text(text)
+                self.assertEqual(codec.decode(ids), text)
+                pieces = [codec.decode([i]) for i in ids]
+                self.assertEqual([p for p in pieces if any(c.isdigit() for c in p)],
+                                 [c for c in text if c.isdigit()])
+        self.assertEqual(codec.encode_text(" 2027")[1:], codec.encode_text("2027"))
+
+    def test_tokenizer_without_digit_split_is_refused(self):
+        from tokenizers import Tokenizer, models, pre_tokenizers, trainers
+        from slm.tokenization import LocalCodec
+        old = Tokenizer(models.BPE())
+        old.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+        old.train_from_iterator(["0123456789 " * 20], trainers.BpeTrainer(
+            vocab_size=300, special_tokens=list(SPECIAL_TOKENS),
+            initial_alphabet=pre_tokenizers.ByteLevel.alphabet()))
+        old.save(str(self.root / "old.json"))
+        with self.assertRaisesRegex(ValueError, "chiffre par chiffre"):
+            LocalCodec(self.root / "old.json")
+
     def test_reserved_markers_remain_plain_in_external_text(self):
         from slm.tokenization import LocalCodec, train_tokenizer
         corpus = self.write_rows("corpus.jsonl", {"split": "train", "text": "Le logement et la santé. " * 20})
